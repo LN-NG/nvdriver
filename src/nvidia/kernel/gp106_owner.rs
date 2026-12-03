@@ -65,7 +65,7 @@ pub(crate) unsafe fn begin_vram_selector(
     if pci.is_null() {
         return Err(-22);
     }
-    let _guard = NodeLockGuard::acquire();
+    let _guard = unsafe { NodeLockGuard::acquire() };
     let records = unsafe { selector_records() };
     let slot = match records.iter().position(|record| record.pci == pci) {
         Some(slot) => slot,
@@ -94,7 +94,7 @@ pub(crate) unsafe fn finish_vram_selector(
     pci: *mut c_void,
     pending: (Option<u32>, Option<u32>),
 ) {
-    let _guard = NodeLockGuard::acquire();
+    let _guard = unsafe { NodeLockGuard::acquire() };
     let Some(record) = unsafe { selector_records() }.get_mut(slot) else {
         return;
     };

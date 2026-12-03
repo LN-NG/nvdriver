@@ -1086,10 +1086,12 @@ fn gp106_vram_selector_slots_are_per_device_and_refused_when_full() {
         unsafe { gp106_owner::begin_vram_selector(300usize as *mut c_void) },
         Err(-28)
     );
-    // A device that already owns a slot reuses it.
-    let (again, owed) = unsafe { gp106_owner::begin_vram_selector(tokens[5]) }.unwrap();
-    assert_eq!(again, slots[5]);
-    assert_eq!(owed, (None, None));
+    // A concurrent discovery on a device whose slot is already in flight is
+    // refused instead of sharing the slot or clearing a pending drop.
+    assert_eq!(
+        unsafe { gp106_owner::begin_vram_selector(tokens[5]) },
+        Err(-16)
+    );
     // A restore that could not be finished stays owed on that same slot.
     unsafe { gp106_owner::finish_vram_selector(slots[3], tokens[3], (Some(7), Some(2))) };
     let (reused, owed) = unsafe { gp106_owner::begin_vram_selector(tokens[3]) }.unwrap();
