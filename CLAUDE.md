@@ -21,7 +21,7 @@ The points most likely to be violated by accident:
 Run everything from the repository root so rustup picks the pinned toolchain (`rust-toolchain.toml`, 1.100.0, target `x86_64-unknown-none`).
 
 ```sh
-sh tools/validate_all.sh        # the 30-step gate; one PASS/FAIL line per step, logs in target/validate-logs/<step>.log
+sh tools/validate_all.sh        # the 36-step gate; one PASS/FAIL/SKIP line per step, logs in target/validate-logs/<step>.log
 make modules                    # Rust core -> nv-rust.o_binary, Kbuild -> kernel-open/*.ko, then tools/check_kernel_module.py
 make check                      # fmt + clippy -D warnings + `--check` of every generated table (needs REA_PYTHON)
 make test                       # cargo test --workspace

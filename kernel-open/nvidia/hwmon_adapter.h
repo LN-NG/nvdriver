@@ -4,6 +4,7 @@
 
 #include <linux/types.h>
 
+struct device;
 struct pci_dev;
 
 /* Bitmask bits for nv_rs_hwmon_sample::valid_mask (must match gpu::hwmon_telemetry). */
@@ -36,6 +37,8 @@ struct nv_rs_hwmon_sample {
 };
 
 /* Register/unregister a standard Linux /sys/class/hwmon sensor node per GPU. */
+int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id);
+void nv_rs_hwmon_unregister_dev(struct device *dev);
 int nv_rs_hwmon_register(struct pci_dev *pdev);
 void nv_rs_hwmon_unregister(struct pci_dev *pdev);
 

@@ -402,6 +402,9 @@ pub struct GspFamilyWprParams {
     pub has_tu102_debug_fuse: bool,
 }
 
+/// `kpmuReservedMemorySizeGet` on GB202..GB207 (`PDB_PROP_KPMU_SELF_INIT`): 9 MiB + 16 MiB + 4 KiB, 128 KiB-aligned.
+pub const GB20X_PMU_RESERVED: u64 = 0x192_0000;
+
 /// Returns the exact stock 580.178.04 `_nv005920rm` WPR2 & boot parameters for `profile`.
 pub const fn wpr_params_for_profile(
     profile: &super::chip_arch::ChipProfile,
@@ -473,6 +476,21 @@ pub const fn wpr_params_for_profile(
             frts_size: 0,
             non_wpr_heap_size: if is_gb_tegra { 0 } else { 0x20_0000 },
             pmu_reserved_size: if is_gb_tegra { 0 } else { 0x40_0000 },
+            wpr2_size_cap: None,
+            needs_ad102_scrubber: false,
+            uses_legacy_hs_falcon: false,
+            has_tu102_debug_fuse: false,
+        },
+        // GB202..GB207 (open-gpu-kernel-modules 580.178.04): the bare-metal heap is the 22 MiB LibOS3 carveout plus
+        // the 14 MiB Hopper+ base (`fwHeapParamBaseSize`), `kgspGetFrtsSize_TU102` gives 1 MiB, and
+        // `kpmuReservedMemorySizeGet` reserves the self-init PMU's FRTS-side buffers.
+        ArchFamily::Blackwell2 if !is_gb_tegra => GspFamilyWprParams {
+            heap_min_mb: if vgpu_host { 581 } else { 88 },
+            heap_max_mb: if vgpu_host { 1093 } else { 280 },
+            heap_extra_bytes: 0x240_0000,
+            frts_size: 0x10_0000,
+            non_wpr_heap_size: 0x23_0000,
+            pmu_reserved_size: GB20X_PMU_RESERVED,
             wpr2_size_cap: None,
             needs_ad102_scrubber: false,
             uses_legacy_hs_falcon: false,
@@ -1521,6 +1539,22 @@ mod tests {
         assert_eq!(
             wpr_params_for_profile(&gb202, false).non_wpr_heap_size,
             0x23_0000
+        );
+        let p_gb202 = wpr_params_for_profile(&gb202, false);
+        assert_eq!(p_gb202.frts_size, 0x10_0000);
+        assert_eq!(p_gb202.pmu_reserved_size, 0x192_0000);
+        // RTX 5070 (12 GiB): 22 + 14 + align(12 * 96 KiB, 1 MiB) + 96 MiB
+        assert_eq!(
+            calculate_wpr_heap_size(
+                12 << 30,
+                0,
+                p_gb202.heap_min_mb,
+                p_gb202.heap_max_mb,
+                p_gb202.heap_max_mb,
+                p_gb202.heap_extra_bytes,
+                0
+            ),
+            134 << 20
         );
 
         assert_eq!(gsp_classes_for_profile(&tu102).unwrap().compute, 0xc5c0);

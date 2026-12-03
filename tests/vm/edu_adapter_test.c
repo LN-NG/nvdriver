@@ -7,9 +7,13 @@
 #include <linux/jiffies.h>
 #include <linux/iommu.h>
 #include <linux/mm.h>
+#include <linux/mman.h>
+#include <linux/uaccess.h>
 #include <linux/slab.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/fdtable.h>
 #include <linux/interrupt.h>
 #include "rmapi_node.h"
 #include "pci_adapter.h"
@@ -361,6 +365,275 @@ static int rmapi_read32(void *cookie,u64 offset,u32 *value)
  if(offset==0x20400){*value=30<<8;return 0;}
  return -ERANGE;
 }
+/* System memory of the RM API (rmapi_node.c) DMA-mapped for the listed GPU: an allocation of more than one page is
+ * mapped in one scatterlist, as the original does (nv_dma_map_scatterlist), so behind a translating IOMMU its pages
+ * get one IOVA range, in order; without one each page's DMA address is its own physical address. An allocation that
+ * is not cached (cache type 1 or 2) has an uncached (UC-) kernel mapping until it is freed (nv_set_memory_type). */
+u32 nv_rs_rmapi_os_alloc_pages(u64 count,u64 page,bool contiguous,u32 cache,u64 *token);
+void nv_rs_rmapi_os_free_pages(u64 token);
+u32 nv_rs_rmapi_os_page_phys(u64 token,u64 page_index,u64 *phys);
+u32 nv_rs_rmapi_os_page_dma(u32 gpu_id,u64 token,u64 page_index,u64 *dma_out);
+u32 nv_rs_rmapi_os_kernel_write(u64 token,u64 offset,const u8 *bytes,size_t length);
+/* The cache mode of the kernel page-table entry of `address` (the linear map or a vmap), read as rom_fw_adapter.c
+ * verify_pages does. */
+static bool rmapi_pte_cache_is(unsigned long address,enum page_cache_mode mode)
+{
+ unsigned int level;pteval_t value;unsigned long expected=cachemode2protval(mode)&_PAGE_CACHE_MASK;
+ pte_t *entry=lookup_address(address,&level);
+ if(!entry)return false;
+ value=pte_val(*entry);
+ if(level>PG_LEVEL_4K)value=protval_large_2_4k(value);
+ return (value&_PAGE_CACHE_MASK)==expected;
+}
+/* The cache mode of the kernel's linear mapping of the page at `phys`. */
+static bool rmapi_page_cache_is(u64 phys,bool uncached)
+{
+ return rmapi_pte_cache_is((unsigned long)page_address(pfn_to_page(phys>>PAGE_SHIFT)),uncached?_PAGE_CACHE_MODE_UC_MINUS:_PAGE_CACHE_MODE_WB);
+}
+static int rmapi_sysmem_check(struct pci_dev *pdev,u32 cache)
+{
+ struct iommu_domain *domain=iommu_get_domain_for_dev(&pdev->dev);
+ bool translated=domain&&(domain->type==IOMMU_DOMAIN_DMA||domain->type==IOMMU_DOMAIN_DMA_FQ);
+ u32 gpu_id=((u32)(pci_domain_nr(pdev->bus)&0xffff)<<16)|((u32)pdev->bus->number<<8)|PCI_SLOT(pdev->devfn);
+ u64 token=0,first=0,dma=0,phys[16]={0};unsigned int i;int e=0;u8 byte=0x5a;
+ if(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,cache,&token))e=-ENOMEM;
+ /* the kernel mapping of the whole allocation (vmap; PAGE_KERNEL_NOCACHE when it is not cached) */
+ if(!e&&nv_rs_rmapi_os_kernel_write(token,15*PAGE_SIZE+7,&byte,1))e=-EIO;
+ for(i=0;i<16&&!e;i++){
+  if(nv_rs_rmapi_os_page_dma(gpu_id,token,i,&dma)||nv_rs_rmapi_os_page_phys(token,i,&phys[i]))e=-EIO;
+  else if(!i)first=dma;
+  if(!e&&(translated?dma!=first+(u64)i*PAGE_SIZE:dma!=phys[i]))e=-ERANGE;
+  if(!e&&!rmapi_page_cache_is(phys[i],cache!=0))e=-EPROTO;
+ }
+ if(token)nv_rs_rmapi_os_free_pages(token);
+ /* freed pages are write-back again (only the direct map's entry is read) */
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
+ if(e)pr_err("NV_RS_VM_FAIL rmapi system memory (cache type %u): %d\n",cache,e);
+ return e;
+}
+/* Pinned user pages (class 0x71) of anonymous memory, pinned under the mmap lock as os_lock_user_pages does: the
+ * kernel mapping of the pinned range writes the process's own pages; a range that is not mapped is refused with
+ * NV_ERR_INVALID_ADDRESS (0x1e). Module init runs in the insmod process, whose address space this borrows. */
+u32 nv_rs_rmapi_os_lock_user_pages(u64 address,u64 count,bool writable,u64 *token);
+void nv_rs_rmapi_os_unlock_user_pages(u64 token);
+static int rmapi_user_pages_check(void)
+{
+ unsigned long user=vm_mmap(NULL,0,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);
+ u64 token=0;u8 byte=0x3c;int e=0;
+ if(IS_ERR_VALUE(user)){pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %ld\n",(long)user);return (int)(long)user;}
+ if(nv_rs_rmapi_os_lock_user_pages(user,16,true,&token))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_kernel_write(token,9*PAGE_SIZE+1,&byte,1))e=-EIO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(user+9*PAGE_SIZE+1),1)||byte!=0x3c))e=-EPROTO;
+ if(token)nv_rs_rmapi_os_unlock_user_pages(token);
+ token=0;
+ vm_munmap(user,16*PAGE_SIZE);
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(user,16,true,&token)!=0x1e)e=-EFAULT;
+ if(token)nv_rs_rmapi_os_unlock_user_pages(token);
+ if(e)pr_err("NV_RS_VM_FAIL rmapi pinned user pages: %d\n",e);
+ return e;
+}
+/* Pinned user pages through user mappings of this node's system memory, for a source allocation of cache type `cache`
+ * (1 uncached, 2 write-combined). The source is mapped from the control node into the insmod process, as a client
+ * maps one (mapping context, then mmap), over pages 16-31 of a 48-page anonymous mapping, and an allocation of the
+ * other of the two types over pages 32-47:
+ * - both allocations have a UC- linear map (set_pages_array_uc) and the source's own kernel mapping (vmap) is UC
+ *   (PAGE_KERNEL_NOCACHE) for either type, as the original's (nv_set_memory_type(at, NV_MEMORY_UNCACHED), nv_vmap);
+ *   each user mapping has its allocation's type: UC- (pgprot_noncached) or WC (nv_encode_caching);
+ * - ranges across the anonymous memory and the source, and across the source and the other allocation, are refused
+ *   with NV_ERR_INVALID_ADDRESS (0x1e): one mapping of them would alias some of their pages with a second type;
+ * - the source's range is pinned. A user mapping of the record has the source user mapping's type; the record's
+ *   kernel mapping is WC for a write-combined source and UC (PAGE_KERNEL_NOCACHE) for an uncached one. A byte written
+ *   through the kernel mapping is read back through both user mappings, and a range pinned through the record's user
+ *   mapping gets the same types;
+ * - with the RM objects freed, the mappings removed and their files released, the pinned record still holds the
+ *   source: its pages stay UC- in the linear map, and become write-back only when the record goes. The other
+ *   allocation, which no refused range kept, is write-back as soon as its file is released. */
+u32 nv_rs_rmapi_os_add_context(s32 descriptor,u32 protection,u64 token,u64 page_index,u32 caching);
+u32 nv_rs_rmapi_os_kernel_map(u64 token,u64 size);
+void *nv_rs_rmapi_os_kernel_address(u64 token);
+/* The cache mode of the user area at `address` of the insmod process: the protection nv_rs_rmapi_mmap gave the area,
+ * which vm_insert_page maps every page of it with. */
+static bool rmapi_user_cache_is(unsigned long address,enum page_cache_mode mode)
+{
+ struct vm_area_struct *vma;bool same=false;
+ mmap_read_lock(current->mm);
+ vma=find_vma(current->mm,address);
+ if(vma&&vma->vm_start<=address)same=(pgprot_val(vma->vm_page_prot)&_PAGE_CACHE_MASK)==(cachemode2protval(mode)&_PAGE_CACHE_MASK);
+ mmap_read_unlock(current->mm);
+ return same;
+}
+/* Every page of the kernel mapping of `token` has `mode`. */
+static bool rmapi_kernel_map_cache_is(u64 token,enum page_cache_mode mode)
+{
+ unsigned long kernel=(unsigned long)nv_rs_rmapi_os_kernel_address(token);unsigned int i;
+ for(i=0;i<16;i++)if(!kernel||!rmapi_pte_cache_is(kernel+i*PAGE_SIZE,mode))return false;
+ return true;
+}
+/* A file of the control node and a descriptor of it in the insmod process, which holds a reference of its own. */
+static int rmapi_ctl_open(struct file **node,int *fd)
+{
+ struct file *opened=filp_open("/dev/nvidia-rs-rmapi-ctl",O_RDWR,0);
+ if(IS_ERR(opened))return (int)PTR_ERR(opened);
+ *node=opened;
+ *fd=get_unused_fd_flags(O_CLOEXEC);
+ if(*fd<0)return *fd;
+ fd_install(*fd,get_file(opened));
+ return 0;
+}
+static int rmapi_user_pages_memtype_check(u32 cache)
+{
+ /* user mappings (pgprot_writecombine / pgprot_noncached) and the record's kernel mapping */
+ enum page_cache_mode mode=cache==2?_PAGE_CACHE_MODE_WC:_PAGE_CACHE_MODE_UC_MINUS;
+ enum page_cache_mode other_mode=cache==2?_PAGE_CACHE_MODE_UC_MINUS:_PAGE_CACHE_MODE_WC;
+ enum page_cache_mode kernel_mode=cache==2?_PAGE_CACHE_MODE_WC:_PAGE_CACHE_MODE_UC;
+ u32 other_cache=cache==2?1:2;
+ struct file *node[3]={NULL,NULL,NULL};int fd[3]={-1,-1,-1};
+ unsigned long base=0,record=0,mapped;u64 source=0,other=0,pin=0,again=0,phys[16]={0},other_phys[16]={0};
+ int e=0;unsigned int i;u8 byte=0xa5;
+ for(i=0;i<3&&!e;i++)e=rmapi_ctl_open(&node[i],&fd[i]);
+ if(!e&&(nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,cache,&source)||nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,other_cache,&other)))e=-ENOMEM;
+ for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i])||nv_rs_rmapi_os_page_phys(other,i,&other_phys[i])||!rmapi_page_cache_is(phys[i],true)||!rmapi_page_cache_is(other_phys[i],true))e=-EPROTO;
+ if(!e&&nv_rs_rmapi_os_kernel_map(source,16*PAGE_SIZE))e=-ENOMEM;
+ if(!e&&!rmapi_kernel_map_cache_is(source,_PAGE_CACHE_MODE_UC))e=-EBADMSG;
+ /* read-write contexts of the whole allocations (as RmMapMemory hands them to the control file) */
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,cache)||nv_rs_rmapi_os_add_context(fd[1],3,other,0,other_cache)))e=-EINVAL;
+ if(!e){base=vm_mmap(NULL,0,48*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
+ if(!e){mapped=vm_mmap(node[0],base+16*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+16*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
+ if(!e){mapped=vm_mmap(node[1],base+32*PAGE_SIZE,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);if(mapped!=base+32*PAGE_SIZE)e=IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;}
+ if(!e&&(!rmapi_user_cache_is(base+16*PAGE_SIZE,mode)||!rmapi_user_cache_is(base+32*PAGE_SIZE,other_mode)))e=-EMEDIUMTYPE;
+ /* anonymous memory and the source; the source and the other type; all three */
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+15*PAGE_SIZE,2,true,&pin)!=0x1e)e=-EBADE;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+31*PAGE_SIZE,2,true,&pin)!=0x1e)e=-EBADE;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+16*PAGE_SIZE,32,true,&pin)!=0x1e)e=-EBADE;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base,48,true,&pin)!=0x1e)e=-EBADE;
+ if(pin){nv_rs_rmapi_os_unlock_user_pages(pin);pin=0;}
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+16*PAGE_SIZE,16,true,&pin))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_kernel_write(pin,3*PAGE_SIZE+5,&byte,1))e=-EIO;
+ if(!e&&!rmapi_kernel_map_cache_is(pin,kernel_mode))e=-EBADSLT;
+ /* a user mapping of the pinned record, and a range pinned through it */
+ if(!e&&nv_rs_rmapi_os_add_context(fd[2],3,pin,0,cache))e=-EINVAL;
+ if(!e){record=vm_mmap(node[2],0,16*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED,0);if(IS_ERR_VALUE(record)){e=(int)(long)record;record=0;}}
+ if(!e&&!rmapi_user_cache_is(record,mode))e=-EBADRQC;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(base+19*PAGE_SIZE+5),1)||byte!=0xa5))e=-EPROTO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(record+3*PAGE_SIZE+5),1)||byte!=0xa5))e=-EPROTO;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(record,16,true,&again))e=-ENOMEM;
+ if(!e&&nv_rs_rmapi_os_kernel_map(again,16*PAGE_SIZE))e=-ENOMEM;
+ if(!e&&!rmapi_kernel_map_cache_is(again,kernel_mode))e=-EBADSLT;
+ if(again)nv_rs_rmapi_os_unlock_user_pages(again);
+ /* the RM objects, the mappings and the last references to their files go first */
+ if(record)vm_munmap(record,16*PAGE_SIZE);
+ if(source)nv_rs_rmapi_os_free_pages(source);
+ if(other)nv_rs_rmapi_os_free_pages(other);
+ if(base)vm_munmap(base,48*PAGE_SIZE);
+ for(i=0;i<3;i++)if(fd[i]>=0)close_fd(fd[i]);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ for(i=0;i<3;i++)if(node[i])__fput_sync(node[i]);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(other_phys[i],false))e=-EUCLEAN;
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
+ if(!e&&nv_rs_rmapi_os_kernel_write(pin,15*PAGE_SIZE,&byte,1))e=-EIO;
+ if(pin)nv_rs_rmapi_os_unlock_user_pages(pin);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EPROTO;
+#else
+ /* Before 6.6, __fput_sync() BUG()s outside a kthread, and fput() from insmod defers the final release to the return
+  * to user space, after this check. Only the half before the release runs there. */
+ for(i=0;i<3;i++)if(node[i])fput(node[i]);
+ if(pin)nv_rs_rmapi_os_unlock_user_pages(pin);
+ if(!e)pr_info("NV_RS_VM_NOTE rmapi pinned mapping (cache type %u): lifetime half skipped before 6.6\n",cache);
+#endif
+ if(e)pr_err("NV_RS_VM_FAIL rmapi pinned mapping (cache type %u): %d\n",cache,e);
+ return e;
+}
+/* CodeRabbit on #388: a pinned record holds each allocation once, however many areas of the range map it. An uncached
+ * source allocation of 16 pages is mapped over pages 0-15 of a 32-page area of the insmod process, and that mapping is
+ * split in two at page 8 into the areas mprotect of its second half leaves (no module can call mprotect): a second
+ * context of the source from its page 8 is mapped over pages 8-15 (MAP_FIXED), so two adjacent areas map the source's
+ * pages 0-7 and 8-15 as before.
+ * - the range over both areas is pinned (record 1) and holds the source once;
+ * - record 1 is mapped over pages 16-31 and split at page 24 the same way, and the range over both of its areas is
+ *   pinned (record 2): it holds the source once, the allocation record 1 holds, once;
+ * - all 32 pages, two areas of the source and two of record 1, are pinned (record 3): the source once.
+ * Counting every area held it 2, 4 and 6 times. A byte written through record 3 reads back through both mappings.
+ * With records 2 and 3 gone, the source's RM object freed, the mappings removed and their files released, record 1
+ * alone keeps the source (its pages stay UC-); when record 1 goes the last use is dropped and they are write-back. */
+u64 nv_rs_rmapi_os_pinned_sources(u64 token,u64 source,u64 *of_source);
+/* Maps the mapping context of `node` at `address` for `pages` pages, over what is there. */
+static int rmapi_map_fixed(struct file *node,unsigned long address,unsigned long pages)
+{
+ unsigned long mapped=vm_mmap(node,address,pages*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,0);
+ if(mapped==address)return 0;
+ return IS_ERR_VALUE(mapped)?(int)(long)mapped:-EFAULT;
+}
+/* Two areas of the insmod process meet at `address` and map the same allocation of the RM API node. */
+static bool rmapi_split_at(unsigned long address)
+{
+ struct vm_area_struct *low,*high;bool split=false;
+ mmap_read_lock(current->mm);
+ low=find_vma(current->mm,address-1);
+ high=find_vma(current->mm,address);
+ if(low&&high&&low!=high&&low->vm_end==address&&high->vm_start==address)
+  split=low->vm_ops==high->vm_ops&&low->vm_private_data&&low->vm_private_data==high->vm_private_data;
+ mmap_read_unlock(current->mm);
+ return split;
+}
+/* The pinned record `pin` (record `number`) holds one entry, the allocation `source`. */
+static int rmapi_holds_once(u64 pin,u64 source,unsigned int number)
+{
+ u64 of=0,held=nv_rs_rmapi_os_pinned_sources(pin,source,&of);
+ if(held==1&&of==1)return 0;
+ pr_err("NV_RS_VM_FAIL rmapi pinned split mapping: record %u holds %llu entries, %llu of them the source\n",number,held,of);
+ return -EBADE;
+}
+static int rmapi_user_pages_split_check(void)
+{
+ struct file *node[4]={NULL,NULL,NULL,NULL};int fd[4]={-1,-1,-1,-1};
+ unsigned long base=0;u64 source=0,pin[3]={0,0,0},phys[16]={0};
+ int e=0;unsigned int i;u8 byte=0x6b;
+ for(i=0;i<4&&!e;i++)e=rmapi_ctl_open(&node[i],&fd[i]);
+ if(!e&&nv_rs_rmapi_os_alloc_pages(16,PAGE_SIZE,false,1,&source))e=-ENOMEM;
+ for(i=0;i<16&&!e;i++)if(nv_rs_rmapi_os_page_phys(source,i,&phys[i]))e=-EPROTO;
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[0],3,source,0,1)||nv_rs_rmapi_os_add_context(fd[1],3,source,8,1)))e=-EINVAL;
+ if(!e){base=vm_mmap(NULL,0,32*PAGE_SIZE,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,0);if(IS_ERR_VALUE(base)){e=(int)(long)base;base=0;}}
+ if(!e)e=rmapi_map_fixed(node[0],base,16);
+ if(!e)e=rmapi_map_fixed(node[1],base+8*PAGE_SIZE,8);
+ if(!e&&!rmapi_split_at(base+8*PAGE_SIZE))e=-ENOTUNIQ;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base,16,true,&pin[0]))e=-ENOMEM;
+ if(!e)e=rmapi_holds_once(pin[0],source,1);
+ /* record 1's mapping, split the same way, pinned across both of its areas */
+ if(!e&&(nv_rs_rmapi_os_add_context(fd[2],3,pin[0],0,1)||nv_rs_rmapi_os_add_context(fd[3],3,pin[0],8,1)))e=-EINVAL;
+ if(!e)e=rmapi_map_fixed(node[2],base+16*PAGE_SIZE,16);
+ if(!e)e=rmapi_map_fixed(node[3],base+24*PAGE_SIZE,8);
+ if(!e&&!rmapi_split_at(base+24*PAGE_SIZE))e=-ENOTUNIQ;
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base+16*PAGE_SIZE,16,true,&pin[1]))e=-ENOMEM;
+ if(!e)e=rmapi_holds_once(pin[1],source,2);
+ if(!e&&nv_rs_rmapi_os_lock_user_pages(base,32,true,&pin[2]))e=-ENOMEM;
+ if(!e)e=rmapi_holds_once(pin[2],source,3);
+ /* page 20 of the range is record 1's page 4, the source's page 4 */
+ if(!e&&nv_rs_rmapi_os_kernel_write(pin[2],20*PAGE_SIZE+3,&byte,1))e=-EIO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(base+4*PAGE_SIZE+3),1)||byte!=0x6b))e=-EPROTO;
+ byte=0;
+ if(!e&&(copy_from_user(&byte,(const void __user *)(base+20*PAGE_SIZE+3),1)||byte!=0x6b))e=-EPROTO;
+ for(i=2;i>0;i--)if(pin[i])nv_rs_rmapi_os_unlock_user_pages(pin[i]);
+ if(source)nv_rs_rmapi_os_free_pages(source);
+ if(base)vm_munmap(base,32*PAGE_SIZE);
+ for(i=0;i<4;i++)if(fd[i]>=0)close_fd(fd[i]);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+ for(i=0;i<4;i++)if(node[i])__fput_sync(node[i]);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],true))e=-ESTALE;
+ if(pin[0])nv_rs_rmapi_os_unlock_user_pages(pin[0]);
+ for(i=0;i<16&&!e;i++)if(!rmapi_page_cache_is(phys[i],false))e=-EUCLEAN;
+#else
+ /* as in rmapi_user_pages_memtype_check: the files' last release comes after this check before 6.6 */
+ for(i=0;i<4;i++)if(node[i])fput(node[i]);
+ if(pin[0])nv_rs_rmapi_os_unlock_user_pages(pin[0]);
+ if(!e)pr_info("NV_RS_VM_NOTE rmapi pinned split mapping: lifetime half skipped before 6.6\n");
+#endif
+ if(e)pr_err("NV_RS_VM_FAIL rmapi pinned split mapping: %d\n",e);
+ return e;
+}
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -370,6 +643,12 @@ static int rmapi_start(void)
  e=nv_rs_rmapi_node_gpu_add(rmapi_gpu,0x140000a1);
  if(e!=0){pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e<0?e:-EINVAL;}
  e=nv_rs_rmapi_node_gpu_reader(rmapi_gpu,rmapi_read32,NULL,NULL);
+ if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
+ if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
+ if(!e)e=rmapi_user_pages_check();
+ if(!e)e=rmapi_user_pages_memtype_check(1);
+ if(!e)e=rmapi_user_pages_memtype_check(2);
+ if(!e)e=rmapi_user_pages_split_check();
  if(e){nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();return e;}
  return 0;
 }

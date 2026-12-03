@@ -3,7 +3,33 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+AREAS="memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2"
+
 case "${1:-}" in
+    all)
+        # Every area in turn, for tools/validate_all.sh. Exit 2 (SKIP there) when the
+        # oracle prerequisites are absent; any area that fails is exit 1.
+        # The interpreter default is the top-level Makefile's.
+        if [ -z "${REA_PYTHON:-}" ] && [ -x "$HOME/.local/opt/rea-python/bin/python" ]; then
+            REA_PYTHON="$HOME/.local/opt/rea-python/bin/python"
+        fi
+        export REA_PYTHON="${REA_PYTHON:-python3}"
+        if ! "$REA_PYTHON" -c 'import unicorn, elftools' >/dev/null 2>&1; then
+            echo "SKIP: $REA_PYTHON cannot import Unicorn and pyelftools (set REA_PYTHON to run)" >&2
+            exit 2
+        fi
+        if ! binary=$("$REA_PYTHON" -c 'import sys; sys.path.insert(0, "tools"); from _binary_path import resolve_580_binary; p = resolve_580_binary(); print(p); sys.exit(0 if p.is_file() else 1)'); then
+            echo "SKIP: reference 580.178.04 object not found at ${binary:-<unresolved>} (set NV_RS_580_BINARY to run)" >&2
+            exit 2
+        fi
+        for area in $AREAS; do
+            echo "== gp106 $area"
+            if ! bash tools/gp106/check.sh "$area"; then
+                echo "FAIL: gp106 $area" >&2
+                exit 1
+            fi
+        done
+        ;;
     memory)
         cargo test -p nv-rs-core --lib mmu::vram::
         "${REA_PYTHON:-python3}" tools/check_vram_size_binary.py --check
@@ -122,7 +148,7 @@ case "${1:-}" in
         cargo test -p nv-rs-core --lib original_gp106_pte_policy -- --include-ignored
         ;;
     *)
-        echo "Usage: bash tools/gp106/check.sh {memory|layout|regions|heap-inputs|acr|wpr|sec2|hs-wpr|upload|launch|run|unmap|control|inputs|tlb|pf-cpu|pte-policy|bar2|legacy}" >&2
+        echo "Usage: bash tools/gp106/check.sh {all|${AREAS// /|}}" >&2
         echo "Oracle checks require Unicorn, pyelftools and the extracted 580.178.04 object." >&2
         exit 2
         ;;

@@ -34,6 +34,9 @@ pub struct GspBootUcode {
     pub version: u32,
 }
 
+/// The GSP-FMC of GB202..GB207, as `tools/extract_gsp_boot_ucode.py --chip gb202` writes it.
+pub const FMC_GB202_FIRMWARE: &str = "nvidia/gb202/gsp/fmc-580.bin";
+
 const TU10X: GspBootUcode = GspBootUcode {
     image: include_bytes!("ucode/gsp_rm_boot_tu10x.bin"),
     code_offset: 0,

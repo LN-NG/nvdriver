@@ -19,11 +19,15 @@ Run a single area with `bash tools/gp106/check.sh <area>`. Run the full GP106
 offline set from the repository root with:
 
 ```sh
-for area in memory legacy layout regions heap-inputs acr wpr sec2 hs-wpr upload \
-            launch run unmap control inputs tlb pf-cpu bar2; do
-    bash tools/gp106/check.sh "$area" || exit
-done
+bash tools/gp106/check.sh all
 ```
+
+`all` runs the areas `memory legacy layout regions heap-inputs acr wpr sec2
+hs-wpr upload launch run unmap control inputs tlb pf-cpu pte-policy bar2` in
+that order and stops at the first failure. It exits 2 without running anything
+when the interpreter cannot import Unicorn and pyelftools or the original
+object is not found. `tools/validate_all.sh` runs it as the `gp106_oracles`
+step and reports that exit status as SKIP.
 
 The checks generate fixtures and firmware-derived data under `target/`. JSON
 summaries from the original-instruction checks are under

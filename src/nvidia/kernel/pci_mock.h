@@ -167,6 +167,9 @@ static void pci_iounmap(struct pci_dev*p,void*mem){assert(mem==mmio&&p->mappings
 static int dma_set_mask_and_coherent(struct device*d,u64 mask){if(fail_at==5)return -EIO;d->mask=mask;d->stream=mask;return 0;}
 /* `mask` is the coherent mask, `stream` the streaming one. */
 static int dma_set_mask(struct device*d,u64 mask){if(fail_at==6)return -EIO;d->stream=mask;return 0;}
+#define U32_MAX UINT32_MAX
+/* The device's max DMA segment size (the mock maps no scatterlists). */
+static void dma_set_max_seg_size(struct device*d,unsigned int size){(void)d;(void)size;}
 static u64 dma_get_mask(struct device*d){return d->stream;}
 static bool pci_dev_is_disconnected(struct pci_dev*p){return p->disconnected;}
 static void pci_set_master(struct pci_dev*p){p->master=true;}

@@ -3557,6 +3557,24 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         }
     }
 
+    // BLACKWELL_USERMODE_A (0xc761) on a GB205: the doorbell in BAR1 when bBar1Mapping asks for it, as libcuda does.
+    {
+        let (mut node, cl, _, sub) = setup(0x1b50_00a1);
+        let c = caller(0x9001, false, 1);
+        for (handle, params) in [(0xc761_0001u32, [1u8, 0]), (0xc761_0002, [0, 0])] {
+            assert_eq!(
+                alloc_obj(&mut node, c, cl, sub, handle, 0xc761, &params),
+                status::OK.0
+            );
+            match node.classes.memory.find(cl, handle).unwrap().backing {
+                memory::Backing::Register { offset, bar1, .. } => {
+                    assert_eq!((offset, bar1), (0xbb_0000, params[0] != 0))
+                }
+                other => panic!("expected Register backing on GB205, got {other:?}"),
+            }
+        }
+    }
+
     // 2. Root controls 0x102 (CPU_INFO), 0x204 (DEVICE_IDS), 0x301 (GSYNC_ATTACHED_IDS).
     let (mut node, cl, dev, sub) = setup(0x1770_00a1);
     let c = caller(0x9001, false, 1);
@@ -5788,4 +5806,13 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
         node.classes.first_subdevice_for_gpu(0xc1d0_0001, Some(1)),
         Some(0x2081)
     );
+}
+
+#[test]
+fn gv11b_facts_initialize_xavier_15w_power_limit_default() {
+    let gv11b = GpuFacts::new(0x15b0_00a2, 0x15b0_10de, 0x15b0_10de, 0xa2);
+    assert_eq!(gv11b.power_limit_mw, 15_000);
+
+    let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
+    assert_eq!(gv100.power_limit_mw, 300_000);
 }

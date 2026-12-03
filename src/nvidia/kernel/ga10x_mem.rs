@@ -11,6 +11,8 @@
 //!    buffers): 4 KiB pages, first fit in a bitmap, returned with their objects;
 //!  - the BAR1 window: video memory 1:1 under GSP-RM's BAR1 root, 2 MiB pages (MMU format version 2: PDE =
 //!    address >> 4 | aperture << 1, a 2 MiB PTE in the low half of a 16-byte PDE0 entry = address >> 4 | valid);
+//!  - Hopper and later (`v3`): the window register moved (`NV_XAL_EP_BAR0_WINDOW`, `kbusSetBAR0WindowVidOffset_GH100`)
+//!    and the tables are MMU format version 3, with one more directory level above (PDE4, `kgmmuFmtInitLevels_GH10X`);
 //!  - TLB invalidates through `NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE` (`kgmmuCommitTlbInvalidate_TU102`);
 //!  - VA spaces whose page tables the kernel side owns, with GSP-RM's server-reserved range.
 //!
@@ -19,6 +21,7 @@ use core::ffi::c_void;
 
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp as fw;
+use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
@@ -29,7 +32,14 @@ unsafe extern "C" {
 }
 
 const PBUS_BAR0_WINDOW: u32 = 0x1700;
+/// The same window from Hopper on; video memory only, so without a target field.
+const XAL_EP_BAR0_WINDOW: u32 = 0x10_fd40;
 const PRAMIN: u32 = 0x70_0000;
+/// The page of `NV_VIRTUAL_FUNCTION_DOORBELL` (0x30090). Reached as coherent system memory of kind SMSKED_MESSAGE.
+const VF_DOORBELL_PAGE: u64 = 0x3_0000;
+const BAR1_DOORBELL_BYTES: u64 = 0x1_0000;
+/// What the doorbell takes from the end of the BAR1 window: one PD0 entry.
+const BAR1_DOORBELL_SLOT: u64 = 2 << 20;
 const VF_MMU_INVALIDATE_PDB: u32 = 0xb8_0000 + 0x30a0;
 const VF_MMU_INVALIDATE_UPDB: u32 = 0xb8_0000 + 0x30a4;
 const VF_MMU_INVALIDATE: u32 = 0xb8_0000 + 0x30b0;
@@ -51,14 +61,11 @@ pub(crate) const fn pde_vid(pa: u64) -> u64 {
     (pa >> 4) | 0x2
 }
 
-/// MMU v2 PTE to video memory: valid, aperture 0, kind 0 (pitch).
-pub(crate) const fn pte_vid(pa: u64) -> u64 {
-    (pa >> 4) | 0x1
-}
-
 /// The memory side of one GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xMem {
     pub regs: Regs,
+    /// Hopper and later: MMU format version 3 (`MmuFormat::Ver3`).
+    pub v3: bool,
     pub info: fw::StaticInfo,
     pub bar1_phys: u64,
     pub bar1_size: u64,
@@ -74,8 +81,11 @@ pub(crate) struct Ga10xMem {
     int_pages: usize,
     /// VRAM [0, bar1_mapped) is at BAR1 [0, bar1_mapped).
     pub bar1_mapped: u64,
-    /// A TU10x / TU11x GPU: its engines are exposed by NVIDIA's rule for a Turing (`gsp_split_turing`).
-    pub turing: bool,
+    /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
+    pub bar1_doorbell: u64,
+    /// A TU10x / TU11x or a GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the RTX 3090's
+    /// answers.
+    pub ce_class_db: bool,
     /// Turing: `NV2080_CTRL_CE_UPDATE_CLASS_DB_PARAMS.stubbedCeMask` (bit i: COPYi has no physical engine), with
     /// the copy engines GSP-RM gave no runlist added.
     pub ce_stubbed: u32,
@@ -142,9 +152,10 @@ impl Ga10xMem {
     /// Points the 1 MiB window at `fb` (64 KiB steps); returns the BAR0 offset of `fb`.
     fn window(&self, fb: u64) -> u32 {
         let want = (fb >> 16) as u32; // TARGET (25:24) 0: video memory
-        if self.regs.rd(PBUS_BAR0_WINDOW) != want {
-            self.regs.wr(PBUS_BAR0_WINDOW, want);
-            let _ = self.regs.rd(PBUS_BAR0_WINDOW);
+        let reg = if self.v3 { XAL_EP_BAR0_WINDOW } else { PBUS_BAR0_WINDOW };
+        if self.regs.rd(reg) != want {
+            self.regs.wr(reg, want);
+            let _ = self.regs.rd(reg);
         }
         PRAMIN + (fb & 0xffff) as u32
     }
@@ -311,6 +322,54 @@ impl Ga10xMem {
         self.invalidate_wait()
     }
 
+    // ---- page-table entries ----
+
+    /// A directory entry to a table in video memory.
+    fn pde(&self, pa: u64) -> u64 {
+        if self.v3 {
+            mmu_v3::make_single_pde(Some((pa, true)), false)
+        } else {
+            pde_vid(pa)
+        }
+    }
+
+    /// The table a directory entry points to; `None` for a PTE or an entry without one.
+    pub fn pde_target(&self, e: u64) -> Option<u64> {
+        if self.v3 {
+            mmu_v3::pde_child(e)
+        } else if e & 1 != 0 || (e >> 1) & 3 == 0 {
+            None
+        } else {
+            Some(((e >> 8) & ((1 << 46) - 1)) << 12)
+        }
+    }
+
+    fn pte(&self, pa: u64, sys: bool, kind: u8, priv_only: bool, read_only: bool) -> u64 {
+        if self.v3 {
+            return mmu_v3::make_rm_pte(pa, sys, kind, priv_only, read_only);
+        }
+        // valid, aperture 0 video / 2 coherent system (+ VOL), PRIVILEGE (5), READ_ONLY (6), address 53:8, kind 63:56
+        (pa >> 4)
+            | 1
+            | if sys { (2 << 1) | (1 << 3) } else { 0 }
+            | if priv_only { 1 << 5 } else { 0 }
+            | if read_only { 1 << 6 } else { 0 }
+            | (u64::from(kind) << 56)
+    }
+
+    /// `va`'s entry in each directory from the root down, as byte offsets: the last one is the small-page half of its
+    /// PD0 entry. Version 2: PD3 (4 x 8 B, VA 48:47), PD2 (512 x 8 B, 46:38), PD1 (37:29), PD0 (256 x 16 B, 28:21).
+    /// Version 3: PD4 (2 x 8 B, VA 56) above, and PD3 is a full table (55:47).
+    fn dirs(&self, va: u64) -> ([u64; 5], usize) {
+        let (pd2, pd1) = (((va >> 38) & 0x1ff) * 8, ((va >> 29) & 0x1ff) * 8);
+        let pd0 = ((va >> 21) & 0xff) * 16 + 8;
+        if self.v3 {
+            ([((va >> 56) & 1) * 8, ((va >> 47) & 0x1ff) * 8, pd2, pd1, pd0], 5)
+        } else {
+            ([((va >> 47) & 3) * 8, pd2, pd1, pd0, 0], 4)
+        }
+    }
+
     // ---- BAR1 ----
 
     /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways. The
@@ -321,7 +380,12 @@ impl Ga10xMem {
     /// last PD0 is then filled only as far as BAR1 goes; its other PTEs stay invalid (`alloc` zeroes the page).
     #[inline(never)]
     pub fn bar1_identity(&mut self) -> Result<(), i32> {
-        let Some((len, n_pd0)) = fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
+        // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
+        let doorbell_bytes = if self.v3 { BAR1_DOORBELL_SLOT } else { 0 };
+        let Some((len, n_pd0, vram)) =
+            fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
+                .and_then(|(len, n)| Some((len, n, len.checked_sub(doorbell_bytes)?)))
+                .filter(|e| e.2 != 0)
         else {
             crate::ga10x_gsp::error(
                 self.regs.0,
@@ -335,36 +399,56 @@ impl Ga10xMem {
         };
         let root = self.info.bar1_pde;
         let old = self.rd64(root);
-        let pd2 = self.alloc(0x1000, 0x1000);
-        let pd1 = self.alloc(0x1000, 0x1000);
-        let pd0 = self.alloc((n_pd0 as u64) << 12, 0x1000);
-        let (Some(pd2), Some(pd1), Some(pd0)) = (pd2, pd1, pd0) else {
-            for p in [pd2, pd1].into_iter().flatten() {
-                self.free(p, 0x1000);
-            }
-            if let Some(p) = pd0 {
-                self.free(p, (n_pd0 as u64) << 12);
-            }
+        // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3
+        let uppers: u64 = if self.v3 { 3 } else { 2 };
+        let Some(pd1) = self.alloc(uppers << 12, 0x1000) else {
+            return Err(ENOMEM);
+        };
+        let Some(pd0) = self.alloc((n_pd0 as u64) << 12, 0x1000) else {
+            self.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
         let mut va = 0u64;
         while va < len {
-            self.wr64(pd0 + (va >> 21) * 16, pte_vid(va));
+            let pte = self.pte(va, false, 0, false, false);
+            self.wr64(pd0 + (va >> 21) * 16, pte);
             va += 2 << 20;
         }
         for i in 0..n_pd0 as u64 {
-            self.wr64(pd1 + 8 * i, pde_vid(pd0 + (i << 12)));
+            self.wr64(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
         }
-        self.wr64(pd2, pde_vid(pd1));
-        self.wr64(root, pde_vid(pd2));
+        for i in 1..uppers {
+            self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
+        }
+        let mut small = None;
+        if self.v3 {
+            let Some(pt) = self.alloc(0x1000, 0x1000) else {
+                self.free(pd0, (n_pd0 as u64) << 12);
+                self.free(pd1, uppers << 12);
+                return Err(ENOMEM);
+            };
+            for i in 0..BAR1_DOORBELL_BYTES >> 12 {
+                let reg = VF_DOORBELL_PAGE + (i << 12);
+                self.wr64(pt + 8 * i, self.pte(reg, true, mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8, false, false));
+            }
+            let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
+            self.wr64(pd0 + (vram >> 21) * 16, big);
+            self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
+            small = Some(pt);
+        }
+        self.wr64(root, self.pde(pd1 + ((uppers - 1) << 12)));
         let _ = self.rd32(root);
-        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(len));
+        let r = self.tlb_invalidate(0).and_then(|()| self.bar1_check(vram));
         if let Err(e) = r {
             self.wr64(root, old);
-            let _ = self.tlb_invalidate(0);
-            self.free(pd0, (n_pd0 as u64) << 12);
-            self.free(pd1, 0x1000);
-            self.free(pd2, 0x1000);
+            // without the invalidate the GPU may still walk these tables: then they stay allocated
+            if self.tlb_invalidate(0).is_ok() {
+                self.free(pd0, (n_pd0 as u64) << 12);
+                self.free(pd1, uppers << 12);
+                if let Some(pt) = small {
+                    self.free(pt, 0x1000);
+                }
+            }
             crate::ga10x_gsp::error(
                 self.regs.0,
                 b"BAR1 window: check failed, taken back (error)\0",
@@ -375,14 +459,15 @@ impl Ga10xMem {
             );
             return Err(e);
         }
-        self.bar1_mapped = len;
+        self.bar1_mapped = vram;
+        self.bar1_doorbell = if self.v3 { vram } else { 0 };
         crate::ga10x_gsp::note(
             self.regs.0,
-            b"BAR1 window: VRAM 1:1 (bytes, PD2, PD1, PD0)\0",
+            b"BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root)\0",
             len,
-            pd2,
             pd1,
             pd0,
+            root,
         );
         Ok(())
     }
@@ -429,16 +514,18 @@ impl Ga10xMem {
     /// The page directories of a new kernel-managed VA space down to the PD0 that covers GSP-RM's reserved range,
     /// and `NV90F1_CTRL_VASPACE_COPY_SERVER_RESERVED_PDES_PARAMS` (0xb8 bytes) for them: levels PD3 0x20 bytes
     /// (shift 47), PD2 / PD1 / PD0 0x1000 bytes (38 / 29 / 21), video memory, 2 MiB pages, as NVIDIA's kernel side
-    /// sent them on this card. `pd[0]` is the root.
+    /// sent them on this card. Version 3: PD4 0x10 bytes (shift 56) above, and PD3 0x1000 bytes. Returns the root.
     #[inline(never)]
-    pub fn vas_server_pdes(&mut self, params: &mut [u8], pd: &mut [u64; 4]) -> Result<(), i32> {
-        const SHIFT: [u32; 4] = [47, 38, 29, 21];
-        const SIZE: [u64; 4] = [0x20, 0x1000, 0x1000, 0x1000];
+    pub fn vas_server_pdes(&mut self, params: &mut [u8]) -> Result<u64, i32> {
+        const SHIFT: [u32; 5] = [56, 47, 38, 29, 21];
+        let (shift, root_size) = if self.v3 { (&SHIFT[..], 0x10) } else { (&SHIFT[1..], 0x20) };
+        let n = shift.len();
+        let mut pd = [0u64; 5];
         let va = SPLIT_VAS_START;
         if params.len() < 0xb8 {
             return Err(EINVAL);
         }
-        for i in 0..4 {
+        for i in 0..n {
             match self.alloc(0x1000, 0x1000) {
                 Some(p) => pd[i] = p,
                 None => {
@@ -449,53 +536,41 @@ impl Ga10xMem {
                 }
             }
         }
-        // PD3[48:47] -> PD2, PD2[46:38] -> PD1, PD1[37:29] -> PD0 (PD0's entries are GSP-RM's)
-        for i in 0..3 {
-            let index = (va >> SHIFT[i]) & if i == 0 { 0x3 } else { 0x1ff };
-            self.wr64(pd[i] + 8 * index, pde_vid(pd[i + 1]));
+        // each directory down to PD1 -> the next one (PD0's entries are GSP-RM's)
+        let (dirs, _) = self.dirs(va);
+        for i in 0..n - 1 {
+            self.wr64(pd[i] + dirs[i], self.pde(pd[i + 1]));
         }
         fw::zero(&mut params[..0xb8]);
         let w = |p: &mut [u8], o: usize, v: u64| fw::wr64(p, o, v).map_err(|_| EINVAL);
         w(params, 0x08, 0x20_0000)?;
         w(params, 0x10, va)?;
         w(params, 0x18, va + SPLIT_VAS_SIZE - 1)?;
-        fw::wr32(params, 0x20, 4).map_err(|_| EINVAL)?;
-        for i in 0..4 {
+        fw::wr32(params, 0x20, n as u32).map_err(|_| EINVAL)?;
+        for i in 0..n {
             let l = 0x28 + 24 * i;
             w(params, l, pd[i])?;
-            w(params, l + 8, SIZE[i])?;
+            w(params, l + 8, if i == 0 { root_size } else { 0x1000 })?;
             fw::wr32(params, l + 16, 1).map_err(|_| EINVAL)?;
-            fw::wr32(params, l + 20, SHIFT[i]).map_err(|_| EINVAL)?;
+            fw::wr32(params, l + 20, shift[i]).map_err(|_| EINVAL)?;
         }
-        Ok(())
+        Ok(pd[0])
     }
 
-    /// The child table an MMU v2 directory entry points to, made (zeroed, from the kernel-side area) when absent.
+    /// The child table a directory entry points to, made (zeroed, from the kernel-side area) when absent.
     #[inline(never)]
     fn pde_child(&mut self, table: u64, off: u64) -> Option<u64> {
-        let e = self.rd64(table + off);
-        if (e >> 1) & 3 != 0 {
-            return Some(((e >> 8) & ((1 << 46) - 1)) << 12);
+        if let Some(child) = self.pde_target(self.rd64(table + off)) {
+            return Some(child);
         }
         let child = self.alloc(0x1000, 0x1000)?;
-        self.wr64(table + off, pde_vid(child));
+        self.wr64(table + off, self.pde(child));
         Some(child)
     }
 
-    /// Looks up the child table of an MMU v2 directory entry without allocating.
-    fn pde_child_ro(&self, table: u64, off: u64) -> Option<u64> {
-        let e = self.rd64(table + off);
-        if (e >> 1) & 3 != 0 {
-            Some(((e >> 8) & ((1 << 46) - 1)) << 12)
-        } else {
-            None
-        }
-    }
-
-    /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root` (PD3): PD3 (4 x 8 B, VA 48:47), PD2
-    /// (512 x 8 B, 46:38), PD1 (512 x 8 B, 37:29), PD0 (256 x 16 B, 28:21; the small-page table in the upper 8
-    /// bytes), PT (512 x 8 B, 20:12). `sys`: coherent system memory. `kind`: `NV_MMU_VER2_PTE_KIND` (bits 63:56).
-    /// `priv_only`: `NV_MMU_VER2_PTE_PRIVILEGE_TRUE` (bit 5). `read_only`: `NV_MMU_VER2_PTE_READ_ONLY_TRUE` (bit 6).
+    /// Maps one 4 KiB page at `va` in the kernel-managed space with root `root`: the directories of `dirs`, then PT
+    /// (512 x 8 B, VA 20:12). `sys`: coherent system memory. `kind`: `NV_MMU_PTE_KIND_*`. `priv_only`, `read_only`:
+    /// the privilege and read-only bits (version 3: their `PCF` values).
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn map4k_flags(
@@ -508,29 +583,17 @@ impl Ga10xMem {
         priv_only: bool,
         read_only: bool,
     ) -> Result<(), i32> {
-        let pd2 = self.pde_child(root, ((va >> 47) & 3) * 8).ok_or(ENOMEM)?;
-        let pd1 = self
-            .pde_child(pd2, ((va >> 38) & 0x1ff) * 8)
-            .ok_or(ENOMEM)?;
-        let pd0 = self
-            .pde_child(pd1, ((va >> 29) & 0x1ff) * 8)
-            .ok_or(ENOMEM)?;
-        let pt = self
-            .pde_child(pd0, ((va >> 21) & 0xff) * 16 + 8)
-            .ok_or(ENOMEM)?;
-        // PTE: valid, aperture 0 video / 2 coherent system (+ VOL), PRIVILEGE (5), READ_ONLY (6),
-        // address 53:8, kind 63:56
-        let pte = (pa >> 4)
-            | 1
-            | if sys { (2 << 1) | (1 << 3) } else { 0 }
-            | if priv_only { 1 << 5 } else { 0 }
-            | if read_only { 1 << 6 } else { 0 }
-            | (u64::from(kind) << 56);
+        let (dirs, n) = self.dirs(va);
+        let mut pt = root;
+        for &off in &dirs[..n] {
+            pt = self.pde_child(pt, off).ok_or(ENOMEM)?;
+        }
+        let pte = self.pte(pa, sys, kind, priv_only, read_only);
         self.wr64(pt + ((va >> 12) & 0x1ff) * 8, pte);
         Ok(())
     }
 
-    /// Maps one 4 KiB unprivileged read-write page with explicit `NV_MMU_VER2_PTE_KIND` (bits 63:56).
+    /// Maps one 4 KiB unprivileged read-write page with explicit `NV_MMU_PTE_KIND_*`.
     #[inline(never)]
     pub fn map4k_kind(
         &mut self,
@@ -552,18 +615,14 @@ impl Ga10xMem {
     /// Clears one 4 KiB PTE at `va` in the kernel-managed space with root `root`, if present.
     #[inline(never)]
     pub fn unmap4k(&mut self, root: u64, va: u64) {
-        let Some(pd2) = self.pde_child_ro(root, ((va >> 47) & 3) * 8) else {
-            return;
-        };
-        let Some(pd1) = self.pde_child_ro(pd2, ((va >> 38) & 0x1ff) * 8) else {
-            return;
-        };
-        let Some(pd0) = self.pde_child_ro(pd1, ((va >> 29) & 0x1ff) * 8) else {
-            return;
-        };
-        let Some(pt) = self.pde_child_ro(pd0, ((va >> 21) & 0xff) * 16 + 8) else {
-            return;
-        };
+        let (dirs, n) = self.dirs(va);
+        let mut pt = root;
+        for &off in &dirs[..n] {
+            let Some(child) = self.pde_target(self.rd64(pt + off)) else {
+                return;
+            };
+            pt = child;
+        }
         self.wr64(pt + ((va >> 12) & 0x1ff) * 8, 0);
     }
 
@@ -571,9 +630,9 @@ impl Ga10xMem {
     /// 0x13, NVENC0 0x1b, SW 0x22, SEC2 0x26, OFA 0x33). NVIDIA's kernel side exposes all but SEC2 and COPY4 (its
     /// GET_ENGINES_V2 and CE_GET_ALL_CAPS answers on this card; CE4 work faults with RC 71 when a client uses it).
     pub fn engine_exposed(&self, t: u32) -> bool {
-        if self.turing {
-            // TU1xx: every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
-            // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116
+        if self.ce_class_db {
+            // every engine with a class (no SEC2 class) but the copy engines GSP-RM reports stubbed
+            // (`kceUpdateClassDB_KERNEL`, `gpuUpdateEngineTable_IMPL`); COPY4 is a real engine on a TU116 and on a GB205
             return nv_rs_core::gpu::gsp_split_turing::engine_exposed(
                 &self.info.engine_caps,
                 self.ce_stubbed,

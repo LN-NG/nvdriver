@@ -13,8 +13,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::rmapi::alloc_registry::{
-    AllocLedger, AllocRecord, DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord,
-    GpuSlotLedger, SysmemPagePool, UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
+    pinned_area_bytes, sysmem_make_uncached, sysmem_may_release, AllocLedger, AllocRecord,
+    DmaMapLedger, DmaMapRecord, FileMappingLedger, FileMappingRecord, GpuSlotLedger,
+    PinnedRangeCache, PinnedSources, SysmemPageAttrs, SysmemPagePool, SysmemUncached,
+    UvmCpuDmaLedger, UvmCpuDmaRecord, UvmCpuDmaSlot,
 };
 use nv_rs_core::rmapi::memory::{MappingContext, OsMemory, OsToken};
 use nv_rs_core::rmapi::status;
@@ -61,6 +63,13 @@ unsafe extern "C" {
         descriptor: i32,
         address: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_map_doorbell(
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+        address: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_map_video(
         gpu_id: u32,
         offset: u64,
@@ -86,6 +95,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
     fn nv_rs_rmapi_os_flush_gpu_cache();
     fn nv_rs_rmapi_os_ctl_fd_owner(descriptor: i32) -> u64;
+    fn nv_rs_rmapi_os_pages_uc(pages: *mut c_void, count: u64) -> bool;
+    fn nv_rs_rmapi_os_pages_wb(pages: *mut c_void, count: u64) -> bool;
 }
 
 /// The kernel's memory services for the RM API nodes. Use only under the node mutex.
@@ -94,7 +105,9 @@ pub struct KernelOs;
 impl OsMemory for KernelOs {
     /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
     /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
-    /// The cache type is recorded only: the pages keep the kernel's cached attribute.
+    /// On x86 an allocation of cache type 1 (uncached) or 2 (write-combined) gets an uncached
+    /// kernel mapping (`nv_rs_sysmem_make_uncached`) and user mappings of its type; elsewhere,
+    /// or when that change fails and is undone, it stays cached.
     fn alloc_pages(
         &mut self,
         _gpu: u32,
@@ -233,6 +246,13 @@ impl OsMemory for KernelOs {
         let bar1_offset = offset
             .checked_add(super::bar1_identity_base(gpu))
             .ok_or(status::INVALID_ADDRESS)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gsp_route::bar1_doorbell(gpu)
+            .is_some_and(|d| bar1_offset.checked_add(length).is_none_or(|end| end > d))
+        {
+            // The doorbell's slot of the window is not video memory.
+            return Err(status::INVALID_ADDRESS);
+        }
         #[cfg(nv_rs_edu_guest)]
         let bar1_offset = offset;
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
@@ -295,6 +315,24 @@ impl OsMemory for KernelOs {
         // descriptor whose device node is not `gpu`.
         match unsafe {
             nv_rs_rmapi_os_map_register(gpu, offset, length, write_only, descriptor, &mut address)
+        } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn map_doorbell(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        let base = crate::gsp_route::bar1_doorbell(gpu).ok_or(status::NOT_SUPPORTED)?;
+        let mut address = 0u64;
+        // SAFETY: as in `map_register`.
+        match unsafe {
+            nv_rs_rmapi_os_map_doorbell(gpu, base + offset, length, descriptor, &mut address)
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
@@ -375,6 +413,15 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_retain(token: u64) -> *mut c_void {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
     let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
     ledger.retain_live(slots.as_mut_slice(), token) as *mut c_void
+}
+
+/// A use of the allocation at `alloc_ptr`, freed by its RM object or not, for the pinned range (class 0x71) that was
+/// pinned through a user mapping of it (`AllocLedger::retain_ptr`); dropped with `nv_rs_alloc_reg_put_ptr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_alloc_reg_retain_ptr(alloc_ptr: *mut c_void) -> bool {
+    let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
+    let slots = unsafe { &mut *ptr::addr_of_mut!(ALLOC_SLOTS) };
+    ledger.retain_ptr(slots.as_mut_slice(), alloc_ptr as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -761,6 +808,127 @@ pub unsafe extern "C" fn nv_rs_sysmem_pool_release_storage() {
     pool.reset();
     slots.clear_and_free();
     SYSMEM_POOL_LEN.store(0, Ordering::Release);
+}
+
+/// The `struct page *` array of one allocation in `rmapi_node.c`, whose kernel mapping
+/// `nv_rs_rmapi_os_pages_uc` / `nv_rs_rmapi_os_pages_wb` change.
+struct OsPages {
+    pages: *mut c_void,
+    count: u64,
+}
+
+impl SysmemPageAttrs for OsPages {
+    fn set_uncached(&mut self) -> bool {
+        // SAFETY: `pages` is the caller's array of `count` pages, which it owns for the call.
+        unsafe { nv_rs_rmapi_os_pages_uc(self.pages, self.count) }
+    }
+    fn set_write_back(&mut self) -> bool {
+        // SAFETY: as in `set_uncached`.
+        unsafe { nv_rs_rmapi_os_pages_wb(self.pages, self.count) }
+    }
+}
+
+/// Makes the kernel mapping of a new allocation that is not cached uncached
+/// (`sysmem_make_uncached`): 0 uncached, 1 cached everywhere (a failed change was undone),
+/// -1 the pages could not be restored and the caller leaks them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_make_uncached(pages: *mut c_void, count: u64) -> i32 {
+    match sysmem_make_uncached(&mut OsPages { pages, count }) {
+        SysmemUncached::Uncached => 0,
+        SysmemUncached::Cached => 1,
+        SysmemUncached::Leak => -1,
+    }
+}
+
+/// Before an allocation's pages go back to the pool or the page allocator
+/// (`sysmem_may_release`): `false` when they must be leaked instead.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_sysmem_may_release(
+    pages: *mut c_void,
+    count: u64,
+    kernel_uc: bool,
+) -> bool {
+    sysmem_may_release(kernel_uc, &mut OsPages { pages, count })
+}
+
+/// The bytes of the range `[start, end)` being pinned for class 0x71 inside the user area `[vm_start, vm_end)`
+/// (`pinned_area_bytes`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64) -> u64 {
+    pinned_area_bytes(start, end, vm_start, vm_end)
+}
+
+/// The cache type of a range pinned for class 0x71 from its length and the bytes of it inside uncached and
+/// write-combined user mappings of this node's allocations (`PinnedRangeCache::of`): `NV_MEMORY_*` 0 cached,
+/// 1 uncached, 2 write-combined; `u32::MAX` refused (NV_ERR_INVALID_ADDRESS).
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_pinned_range_cache(
+    range_bytes: u64,
+    uncached_bytes: u64,
+    write_combined_bytes: u64,
+) -> u32 {
+    PinnedRangeCache::of(range_bytes, uncached_bytes, write_combined_bytes)
+        .memory_type()
+        .unwrap_or(u32::MAX)
+}
+
+/// One user area of a range being pinned for class 0x71, which maps the allocation `owner` (`nv_rs_rmapi_pin_scan`):
+/// adds it, and what a record pinned through it holds for it (`held[..held_count]`: `owner` itself, or the allocations
+/// a pinned record holds), to the sorted sets `owners[..*owner_count]` and `sources[..*source_count]`, each with room
+/// for `capacity` (`PinnedSources::add_area`), so the record holds each allocation once. `false`: the range would
+/// exceed that room and is refused (NV_ERR_INSUFFICIENT_RESOURCES).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn nv_rs_pinned_sources_add(
+    owners: *mut *mut c_void,
+    owner_count: *mut u64,
+    sources: *mut *mut c_void,
+    source_count: *mut u64,
+    capacity: u64,
+    owner: *mut c_void,
+    held: *const *mut c_void,
+    held_count: u64,
+) -> bool {
+    if owners.is_null()
+        || owner_count.is_null()
+        || sources.is_null()
+        || source_count.is_null()
+        || (held.is_null() && held_count != 0)
+    {
+        return false;
+    }
+    let (Ok(capacity), Ok(held_count)) = (usize::try_from(capacity), usize::try_from(held_count))
+    else {
+        return false;
+    };
+    // SAFETY: the caller gives two arrays of `capacity` pointers (pointer-sized, as `usize` is), the counts it keeps
+    // for them, and `held_count` pointers at `held`, all its own for the call; the sets and `held` do not overlap.
+    let (owners, sources, held, owner_count, source_count) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(owners.cast::<usize>(), capacity),
+            core::slice::from_raw_parts_mut(sources.cast::<usize>(), capacity),
+            if held_count == 0 {
+                &[][..]
+            } else {
+                core::slice::from_raw_parts(held.cast::<usize>(), held_count)
+            },
+            &mut *owner_count,
+            &mut *source_count,
+        )
+    };
+    let (Ok(owners_now), Ok(sources_now)) = (
+        usize::try_from(*owner_count),
+        usize::try_from(*source_count),
+    ) else {
+        return false;
+    };
+    let Some(mut set) = PinnedSources::new(owners, owners_now, sources, sources_now) else {
+        return false;
+    };
+    let added = set.add_area(owner as usize, held).is_ok();
+    *owner_count = set.owner_count() as u64;
+    *source_count = set.sources().len() as u64;
+    added
 }
 
 static mut UVM_CPU_DMA_LEDGER: UvmCpuDmaLedger = UvmCpuDmaLedger::new();

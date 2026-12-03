@@ -203,6 +203,88 @@ pub const fn make_pte(
         | peer_bits
 }
 
+/// A PTE as NVIDIA's kernel side writes it (`kgmmuTranslatePtePcfFromSw_GH100`): access counters off, system memory
+/// coherent and uncached, video memory cached, read-only without atomics. `kind`: `NV_MMU_PTE_KIND_*` (4 bits here).
+#[inline]
+pub const fn make_rm_pte(
+    phys: u64,
+    sysmem: bool,
+    kind: u8,
+    privileged: bool,
+    read_only: bool,
+) -> u64 {
+    // NV_MMU_VER3_PTE_PCF: 0 uncached, 1 privilege, 2 read-only, 3 no atomics, 4 access counters disabled
+    let pcf = 0x10
+        | if sysmem { 0x1 } else { 0 }
+        | if privileged { 0x2 } else { 0 }
+        | if read_only { 0xc } else { 0 };
+    PTE_VALID_TRUE
+        | if sysmem { 2 << 1 } else { 0 }
+        | (pcf << 3)
+        | ((kind as u64 & 0xf) << 8)
+        | (phys & PDE_ADDRESS)
+}
+
+/// The V3 form of a leaf PTE in the V2 format with a Turing or later kind (`mmu_v2::make_pte_4k_kind` and the like, whose
+/// Volta kinds are already mapped): the same memory, protection and caching. Access counters stay on, as `make_pte`
+/// writes them for UVM. An invalid entry has no V3 counterpart of its own here and becomes 0; so does one whose kind does
+/// not fit V3's four bits or whose address is above bit 51, so that an access faults instead of using another kind or page.
+#[inline]
+pub const fn from_v2_pte(v2: u64) -> u64 {
+    use super::mmu_v2;
+    let kind = v2 >> 56;
+    if v2 & PTE_VALID_TRUE == 0 || kind > 0xf {
+        return 0;
+    }
+    if kind == PTE_KIND_SMSKED_MESSAGE {
+        return make_sked_reflected_pte();
+    }
+    let aperture = (v2 >> 1) & 3;
+    // NV_MMU_VER2_PTE_ADDRESS_VID 32:8 (with the peer id in 35:33) or _SYS 53:8
+    let (page, peer) = if aperture < 2 {
+        (
+            (v2 >> 8) & 0x01ff_ffff,
+            if aperture == 1 { (v2 >> 33) & 7 } else { 0 },
+        )
+    } else {
+        ((v2 >> 8) & 0x3fff_ffff_ffff, 0)
+    };
+    let pcf = if v2 & mmu_v2::PTE_VOL_TRUE != 0 {
+        0x1
+    } else {
+        0
+    } | if v2 & mmu_v2::PTE_PRIVILEGE_TRUE != 0 {
+        0x2
+    } else {
+        0
+    } | if v2 & mmu_v2::PTE_READ_ONLY_TRUE != 0 {
+        0x4
+    } else {
+        0
+    } | if v2 & mmu_v2::PTE_ATOMIC_DISABLE_TRUE != 0 {
+        0x8
+    } else {
+        0
+    };
+    if page >> 40 != 0 {
+        return 0; // above V3's address field
+    }
+    PTE_VALID_TRUE | (aperture << 1) | (pcf << 3) | (kind << 8) | (page << 12) | (peer << 61)
+}
+
+/// `NV_MMU_VER3_PDE_ADDRESS` / `_PTE_ADDRESS` (bits 51:12), in place.
+pub const PDE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+
+/// The child table a directory entry points to: `None` for a PTE or an entry without one.
+#[inline]
+pub const fn pde_child(entry: u64) -> Option<u64> {
+    if entry & PTE_VALID_TRUE != 0 || entry & PDE_APERTURE_SYSTEM_NON_COHERENT_MEMORY == 0 {
+        None
+    } else {
+        Some(entry & PDE_ADDRESS)
+    }
+}
+
 /// Exact `make_sked_reflected_pte_hopper` (`uvm_hopper_mmu.c:220-231`):
 /// `VALID=1 | APERTURE=SYS_NON_COHERENT(3) | PCF=REGULAR_RW_ATOMIC_UNCACHED_ACE(1) | KIND=SMSKED_MESSAGE(0xf)`.
 #[inline]
@@ -372,6 +454,108 @@ mod tests {
         );
         assert_eq!(big, 0x0000_0001_0000_010c);
         assert_eq!(small, 0x0000_0000_7ffe_100a);
+    }
+
+    /// The doorbell page in BAR1 (`kfifoConstructUsermodeMemdescs_GH100`): register offset 0x30000 as coherent system
+    /// memory of kind SMSKED_MESSAGE, uncached, access counters off.
+    #[test]
+    fn the_doorbell_pte() {
+        let pte = make_rm_pte(0x3_0000, true, PTE_KIND_SMSKED_MESSAGE as u8, false, false);
+        assert_eq!(pte, 0x3_0000 | 0xf << 8 | 0x11 << 3 | 2 << 1 | 1);
+    }
+
+    #[test]
+    fn rm_pte_matches_the_named_pcf_values() {
+        let pcf = |pte: u64| (pte >> 3) & 0x1f;
+        let vid = make_rm_pte(0x2_e720_0000, false, 0x6, false, false);
+        assert_eq!(vid, 0x2_e720_0000 | 0x600 | (0x10 << 3) | 1);
+        assert_eq!(pcf(vid), PTE_PCF_REGULAR_RW_ATOMIC_CACHED_ACD);
+        let sys = make_rm_pte(0x1_2345_6000, true, 0, false, false);
+        assert_eq!(sys, 0x1_2345_6000 | (0x11 << 3) | (2 << 1) | 1);
+        assert_eq!(pcf(sys), PTE_PCF_REGULAR_RW_ATOMIC_UNCACHED_ACD);
+        assert_eq!(
+            pcf(make_rm_pte(0, true, 0, false, true)),
+            PTE_PCF_REGULAR_RO_NO_ATOMIC_UNCACHED_ACD
+        );
+        assert_eq!(
+            pcf(make_rm_pte(0, true, 0, true, true)),
+            PTE_PCF_PRIVILEGE_RO_NO_ATOMIC_UNCACHED_ACD
+        );
+        // the same entry the UVM side writes, but for its access counters flag
+        assert_eq!(
+            vid,
+            make_pte(
+                Aperture::Video,
+                0x2_e720_0000,
+                Protection::ReadWriteAtomic,
+                true,
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn from_v2_pte_equals_the_v3_encoder() {
+        use crate::uvm::mmu_v2;
+        const GENERIC: u64 = PTE_KIND_GENERIC_MEMORY;
+        for prot in [
+            Protection::ReadOnly,
+            Protection::ReadWrite,
+            Protection::ReadWriteAtomic,
+        ] {
+            for cached in [false, true] {
+                let pa = 0x2_e71f_f000;
+                assert_eq!(
+                    from_v2_pte(mmu_v2::make_pte_4k_kind(pa, true, prot, cached, GENERIC)),
+                    make_pte(Aperture::Video, pa, prot, cached, true)
+                );
+                let pa = 0x7f_2345_6000; // system memory above what 25 address bits hold
+                assert_eq!(
+                    from_v2_pte(mmu_v2::make_pte_4k_kind(pa, false, prot, cached, GENERIC)),
+                    make_pte(Aperture::SystemCoherent, pa, prot, cached, true)
+                );
+                let pa = 0x8000_1000;
+                assert_eq!(
+                    from_v2_pte(mmu_v2::make_pte_peer_4k_kind(pa, 5, prot, cached, GENERIC)),
+                    make_pte(Aperture::Peer(5), pa, prot, cached, true)
+                );
+            }
+        }
+        // the SKED page (its Volta kind 0xca mapped to 0x0f before), pitch, and invalid entries
+        assert_eq!(from_v2_pte((0x0f << 56) | 1), make_sked_reflected_pte());
+        assert_eq!(
+            from_v2_pte(mmu_v2::make_pte_4k(
+                0x1000,
+                true,
+                Protection::ReadWriteAtomic,
+                true
+            )),
+            0x1001
+        );
+        assert_eq!(from_v2_pte(0), 0);
+        // Kinds that only exist in eight bits: not 0xf (a reflected SKED entry) and not 0xb
+        assert_eq!(from_v2_pte((0x1f << 56) | 1), 0);
+        assert_eq!(from_v2_pte((0xdb << 56) | 1), 0);
+        // system memory at the end of V3's address field, and one bit above it
+        let sys = |pa| from_v2_pte(mmu_v2::make_pte_4k(pa, false, Protection::ReadWrite, true));
+        assert_eq!(sys(PDE_ADDRESS) & PDE_ADDRESS, PDE_ADDRESS);
+        assert_eq!(sys(1 << 52), 0);
+    }
+
+    #[test]
+    fn pde_child_reads_back_what_the_encoders_write() {
+        let pa = 0x2_e71f_f000;
+        assert_eq!(
+            pde_child(make_single_pde(Some((pa, true)), false)),
+            Some(pa)
+        );
+        assert_eq!(
+            pde_child(make_dual_pde(None, Some((pa, true)), false)[1]),
+            Some(pa)
+        );
+        assert_eq!(pde_child(make_single_pde(None, false)), None);
+        assert_eq!(pde_child(0), None);
+        assert_eq!(pde_child(make_rm_pte(pa, false, 0, false, false)), None);
     }
 
     #[test]

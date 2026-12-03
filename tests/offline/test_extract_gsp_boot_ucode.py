@@ -142,11 +142,21 @@ def _make_full_chip_entries(chips: list[str]) -> dict[str, bytes]:
         spec = extractor.CHIPS[chip]
         bl = spec["bootloader"]
         entries[f"{bl}_BINDATA_LABEL_UCODE_DESC_PROD_data"] = gzip.compress(b"\x04" * 44)
-        entries[f"{bl}_BINDATA_LABEL_UCODE_IMAGE_PROD_data"] = _raw_deflate(b"\x55" * 512)
-        _add_hs_entries(entries, spec["booter_load"], num_sigs=2)
-        _add_hs_entries(entries, spec["booter_unload"], num_sigs=1)
+        image = b"\x55" * 512
+        if not spec.get("bootloader_image_stored"):
+            image = _raw_deflate(image)
+        entries[f"{bl}_BINDATA_LABEL_UCODE_IMAGE_PROD_data"] = image
+        if "booter_load" in spec:
+            _add_hs_entries(entries, spec["booter_load"], num_sigs=2)
+            _add_hs_entries(entries, spec["booter_unload"], num_sigs=1)
         if "scrubber" in spec:
             _add_hs_entries(entries, spec["scrubber"], num_sigs=1)
+        if "fmc" in spec:
+            fmc = f"{spec['fmc']}_BINDATA_LABEL"
+            entries[f"{fmc}_UCODE_HASH_data"] = b"f" * 48
+            entries[f"{fmc}_UCODE_SIG_data"] = b"w" * 96
+            entries[f"{fmc}_UCODE_PKEY_data"] = b"\x88" * 97
+            entries[f"{fmc}_UCODE_IMAGE_data"] = b"\x99" * 1024
     return entries
 
 
@@ -155,7 +165,7 @@ class ExtractGspBootUcodeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             obj = root / "nv-kernel.o_binary"
-            obj.write_bytes(_make_elf64(_make_full_chip_entries(["ga102", "ad102"])))
+            obj.write_bytes(_make_elf64(_make_full_chip_entries(["ga102", "ad102", "gb202"])))
             out_dir = root / "fw"
 
             buf = io.StringIO()
@@ -181,6 +191,33 @@ class ExtractGspBootUcodeTests(unittest.TestCase):
             self.assertEqual(hs[0], 0x3C)
             self.assertEqual(hs[1], 2 * 384)
             self.assertEqual(hs[8], 36)
+
+    def test_gb202_writes_bootloader_and_fmc_container(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            obj = Path(td) / "nv-kernel.o_binary"
+            obj.write_bytes(_make_elf64(_make_full_chip_entries(["gb202"])))
+            with redirect_stdout(io.StringIO()):
+                rc = extractor.main(["--rm-object", str(obj), "--chip", "gb202", "--out-dir", td])
+            self.assertEqual(rc, 0)
+            gsp = Path(td) / "gb202" / "gsp"
+            self.assertEqual(sorted(f.name for f in gsp.iterdir()), ["bootloader-580.bin", "fmc-580.bin"])
+
+            elf = (gsp / "fmc-580.bin").read_bytes()
+            self.assertEqual(elf[:7], b"\x7fELF\x01\x01\x01")
+            shoff = struct.unpack_from("<I", elf, 32)[0]
+            shentsize, shnum, shstrndx = struct.unpack_from("<3H", elf, 46)
+            hdrs = [struct.unpack_from("<10I", elf, shoff + i * shentsize) for i in range(shnum)]
+            names = elf[hdrs[shstrndx][4] :]
+            got = {names[h[0] : names.index(b"\0", h[0])].decode(): elf[h[4] : h[4] + h[5]] for h in hdrs[2:]}
+            self.assertEqual(
+                got,
+                {
+                    "hash": b"f" * 48,
+                    "signature": b"w" * 96,
+                    "publickey": b"\x88" * 97,
+                    "image": b"\x99" * 1024,
+                },
+            )
 
     def test_extended_section_numbering_xindex(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -56,6 +56,7 @@ step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
 optional_step gsp_620_headers python3 tools/oracle_gsp_620.py
+optional_step gp106_oracles bash tools/gp106/check.sh all
 guest_skip() {
     local name=$1 reason=$2
     echo "$reason" >"$LOGS/$name.log"

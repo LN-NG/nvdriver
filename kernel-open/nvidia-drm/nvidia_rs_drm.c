@@ -26,7 +26,8 @@
 #include <drm/drm_prime.h>
 
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
-                                              u64 memory_size, u64 *out_aligned_size);
+                                              u64 memory_size, u64 page_size,
+                                              u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
                                                    u64 *out_pages_count);
 
@@ -163,6 +164,40 @@ static const struct vm_operations_struct nv_rs_drm_gem_vm_ops = {
     .close = drm_gem_vm_close,
 };
 
+static inline void nv_rs_drm_vm_flags_set(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_set_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_set(vma, flags);
+#elif defined(RHEL_RELEASE_CODE) && defined(RHEL_RELEASE_VERSION)
+#if RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 3)
+    vm_flags_set(vma, flags);
+#else
+    vma->vm_flags |= flags;
+#endif
+#else
+    vma->vm_flags |= flags;
+#endif
+}
+
+static inline void nv_rs_drm_vm_flags_clear(struct vm_area_struct *vma, vm_flags_t flags)
+{
+#if defined(NV_RS_HAVE_VMA_FLAGS_SET_WORD)
+    vma_flags_clear_word(&vma->flags, flags);
+#elif defined(NV_RS_HAVE_VM_FLAGS_SET) || LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+    vm_flags_clear(vma, flags);
+#elif defined(RHEL_RELEASE_CODE) && defined(RHEL_RELEASE_VERSION)
+#if RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 3)
+    vm_flags_clear(vma, flags);
+#else
+    vma->vm_flags &= ~flags;
+#endif
+#else
+    vma->vm_flags &= ~flags;
+#endif
+}
+
 static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
 {
     struct nv_rs_drm_gem_object *nv_gem = to_nv_rs_gem(obj);
@@ -173,24 +208,55 @@ static int nv_rs_drm_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct 
 
     if (nv_gem->kind == NV_RS_GEM_KIND_USER_MEMORY) {
         unsigned long npages = req_len >> PAGE_SHIFT;
+        unsigned long pgoff = vma->vm_pgoff - drm_vma_node_start(&obj->vma_node);
         unsigned long i;
 
-        if (!nv_gem->pages || npages > nv_gem->pages_count)
+        if (!nv_gem->pages || pgoff > nv_gem->pages_count ||
+            npages > nv_gem->pages_count - pgoff)
             return -EINVAL;
         vma->vm_ops = &nv_rs_drm_gem_vm_ops;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-        vm_flags_clear(vma, VM_PFNMAP);
-        vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
-#else
-        vma->vm_flags &= ~VM_PFNMAP;
-        vma->vm_flags |= VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP;
-#endif
+        nv_rs_drm_vm_flags_clear(vma, VM_PFNMAP);
+        nv_rs_drm_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
         for (i = 0; i < npages; i++) {
-            int ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT), nv_gem->pages[i]);
+            int ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT),
+                                     nv_gem->pages[pgoff + i]);
             if (ret)
                 return ret;
         }
         return 0;
+    }
+
+    if (nv_gem->kind == NV_RS_GEM_KIND_NVKMS_MEMORY) {
+        unsigned long npages = req_len >> PAGE_SHIFT;
+        unsigned long pgoff = vma->vm_pgoff - drm_vma_node_start(&obj->vma_node);
+        unsigned long i;
+        int ret = 0;
+
+        mutex_lock(&nv_gem->pages_lock);
+        if (!nv_gem->pages) {
+            struct page **pages = drm_gem_get_pages(obj);
+            if (IS_ERR(pages)) {
+                mutex_unlock(&nv_gem->pages_lock);
+                return PTR_ERR(pages);
+            }
+            nv_gem->pages = pages;
+            nv_gem->pages_count = obj->size >> PAGE_SHIFT;
+        }
+        if (pgoff > nv_gem->pages_count || npages > nv_gem->pages_count - pgoff) {
+            mutex_unlock(&nv_gem->pages_lock);
+            return -EINVAL;
+        }
+        vma->vm_ops = &nv_rs_drm_gem_vm_ops;
+        nv_rs_drm_vm_flags_clear(vma, VM_PFNMAP);
+        nv_rs_drm_vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
+        for (i = 0; i < npages; i++) {
+            ret = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT),
+                                 nv_gem->pages[pgoff + i]);
+            if (ret)
+                break;
+        }
+        mutex_unlock(&nv_gem->pages_lock);
+        return ret;
     }
 
     if (nv_gem->kind == NV_RS_GEM_KIND_DMABUF) {
@@ -517,7 +583,7 @@ static int nv_rs_drm_get_dev_info(struct drm_device *dev, void *data,
     params->gpu_id = slot ? slot->gpu_id : 0;
     params->mig_device = 0;
     params->primary_index = dev && dev->primary ? (u32)dev->primary->index : 0;
-    params->supports_alloc = 0;
+    params->supports_alloc = modeset ? 1 : 0;
     params->supports_sync_fd = 1;
     params->supports_semsurf = 0;
     return 0;
@@ -764,6 +830,43 @@ static int nv_rs_drm_gem_import_userspace_memory(struct drm_device *dev, void *d
     return ret;
 }
 
+static int nv_rs_drm_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
+                                            struct drm_file *file_priv)
+{
+    struct drm_nvidia_gem_alloc_nvkms_memory_params *p = data;
+    struct nv_rs_drm_gem_object *nv_gem;
+    u64 aligned_size = 0;
+    int ret;
+
+    ret = nv_rs_drm_validate_gem_alloc_nvkms(modeset ? 1 : 0, p->pad0, p->pad1,
+                                             p->memory_size, PAGE_SIZE, &aligned_size);
+    if (ret)
+        return ret;
+
+    nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
+    if (!nv_gem)
+        return -ENOMEM;
+
+    mutex_init(&nv_gem->pages_lock);
+    nv_gem->kind = NV_RS_GEM_KIND_NVKMS_MEMORY;
+    nv_gem->block_linear = p->block_linear;
+    nv_gem->compressible = 0;
+    nv_gem->alloc_flags = p->flags;
+    nv_gem->base.funcs = &nv_rs_drm_gem_funcs;
+
+    ret = drm_gem_object_init(dev, &nv_gem->base, (size_t)aligned_size);
+    if (ret) {
+        mutex_destroy(&nv_gem->pages_lock);
+        kfree(nv_gem);
+        return ret;
+    }
+
+    p->compressible = 0;
+    ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
+    drm_gem_object_put(&nv_gem->base);
+    return ret;
+}
+
 static int nv_rs_drm_eopnotsupp(struct drm_device *dev, void *data,
                                 struct drm_file *file_priv)
 {
@@ -794,7 +897,7 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GEM_MAP_OFFSET, nv_rs_drm_gem_map_offset,
                       DRM_RENDER_ALLOW),
-    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_ALLOC_NVKMS_MEMORY, nv_rs_drm_eopnotsupp,
+    DRM_IOCTL_DEF_DRV(NVIDIA_GEM_ALLOC_NVKMS_MEMORY, nv_rs_drm_gem_alloc_nvkms_memory,
                       DRM_RENDER_ALLOW),
     DRM_IOCTL_DEF_DRV(NVIDIA_GET_CRTC_CRC32_V2, nv_rs_drm_get_crtc_crc32_v2,
                       DRM_RENDER_ALLOW),

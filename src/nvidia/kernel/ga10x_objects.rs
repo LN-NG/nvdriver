@@ -341,26 +341,25 @@ pub(crate) fn vas_kernel_side(
         .position(|v| v.handle == 0)
         .ok_or(ENOSPC)?;
     let mut p = crate::ga10x_mem::params(0xb8)?;
-    let mut pd = [0u64; 4];
-    g.mem.vas_server_pdes(&mut p.get()[..0xb8], &mut pd)?;
+    let root = g.mem.vas_server_pdes(&mut p.get()[..0xb8])?;
     let st = match g.rm_control(client, object, 0x90f1_0106, &mut p.get()[..0xb8]) {
         Ok(st) => st,
         Err(e) => {
-            free_tree(g, pd[0], 0);
+            free_space(g, root);
             return Err(e);
         }
     };
     if st != 0 {
-        free_tree(g, pd[0], 0);
+        free_space(g, root);
         return Ok((st, 0));
     }
     g.objs.vas[slot] = Vas {
         client,
         handle: object,
         gsp_handle: object,
-        root: pd[0],
+        root,
     };
-    Ok((0, pd[0]))
+    Ok((0, root))
 }
 
 /// Returns the PD3 root physical address for a kernel-managed VA space (`FERMI_VASPACE_A` handle
@@ -438,31 +437,37 @@ pub(crate) fn ensure_device_vas_kernel_side(
     }
 }
 
+/// Frees the tables of the kernel-managed space with root `root` (`free_tree`).
+fn free_space(g: &mut Ga10xGpu, root: u64) {
+    let level = if g.mem.v3 { 4 } else { 3 };
+    free_tree(g, root, level);
+}
+
 /// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
-/// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level` 0 = PD3.
+/// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level`: 4 = PD4 (the root
+/// in MMU format version 3) .. 0 = PD0.
 #[inline(never)]
 fn free_tree(g: &mut Ga10xGpu, table: u64, level: u32) {
     if table < g.mem.int_floor || table >= g.mem.int_top {
         return;
     }
     let (entries, stride) = match level {
-        0 => (4u64, 8u64),
-        1 | 2 => (512, 8),
-        3 => (256, 16),
+        4 => (2u64, 8u64),
+        3 if !g.mem.v3 => (4, 8),
+        1..=3 => (512, 8),
+        0 => (256, 16),
         _ => (0, 0),
     };
     for i in 0..entries {
         let off = i * stride;
         // PD0: the small-page table pointer is the upper half; the lower half is a big-page table or a 2 MiB PTE
-        let halves: &[u64] = if level == 3 { &[0, 8] } else { &[0] };
+        let halves: &[u64] = if level == 0 { &[0, 8] } else { &[0] };
         for &h in halves {
-            let e = g.mem.rd64(table + off + h);
-            if e & 1 != 0 || (e >> 1) & 3 == 0 {
+            let Some(child) = g.mem.pde_target(g.mem.rd64(table + off + h)) else {
                 continue; // a PTE, or nothing
-            }
-            let child = ((e >> 8) & ((1 << 46) - 1)) << 12;
-            if level < 3 {
-                free_tree(g, child, level + 1);
+            };
+            if level > 0 {
+                free_tree(g, child, level - 1);
             } else if child >= g.mem.int_floor && child < g.mem.int_top {
                 g.mem.free(child, 0x1000);
             }
@@ -512,7 +517,7 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) {
         root: 0,
     };
     if root != 0 && !g.objs.vas.iter().any(|v| v.handle != 0 && v.root == root) {
-        free_tree(g, root, 0);
+        free_space(g, root);
     }
 }
 
@@ -1169,6 +1174,23 @@ fn golden_run(
     if ctx[2] > GVA[2] - GVA[1] {
         gva[1] = 0x1_2500_0000;
     }
+    // those addresses fit a GA102's sizes: by the GPU's own sizes here, each aligned to its size (the attribute CB
+    // must be, `kgraphicsMapCtxBuffer`)
+    if g.mem.v3 {
+        let mut va = GVA[6];
+        for i in 0..9 {
+            let size = match GID[i] {
+                0 => ctx[0],
+                2 => ctx[2],
+                id => g.gr_global_size[id as usize],
+            };
+            if gva[i] != 0 && size != 0 {
+                let size = size.next_power_of_two();
+                gva[i] = fw::align_up(va, size);
+                va = gva[i] + size;
+            }
+        }
+    }
     let mut pb = crate::ga10x_mem::params(0x230)?;
     let fail = |g: &Ga10xGpu, what: &'static [u8], st: u32| {
         ga10x_gsp::error(g.pci, what, u64::from(st), 0, 0, 0);
@@ -1784,7 +1806,9 @@ pub(crate) fn work_submit_token(g: &mut Ga10xGpu, client: u32, object: u32) -> O
     if engine >= g.runlist.len() || !g.runlist_valid[engine] {
         return None;
     }
-    let token = u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
+    // GB20x: RUNLIST_DOORBELL (30) as well (`kfifoGenerateWorkSubmitTokenHal_GB202`); without it the work never starts
+    let gb20x = g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2);
+    let token = u32::from(gb20x) << 30 | u32::from(g.runlist[engine]) << 16 | (ch.chid & 0xfff);
     let notif_off = u64::from(ch.notif_index.max(1)) * 16;
     if ch.err != 0
         && notif_off.checked_add(16).is_some_and(|end| end <= ch.err_size)
@@ -2017,7 +2041,7 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
 
 /// `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY` (0x00801813 on the device: physAddress, numEntries, flags (APERTURE 1:0
 /// 0 = video memory, 1 = coherent system; ALL_CHANNELS 3), hVASpace, chId, subDeviceId (instance + 1), pasid; 0x20
-/// bytes; as NVIDIA's UVM: 4 entries, flags 8, subDeviceId 1, pasid 0xffffffff).
+/// bytes; as NVIDIA's UVM: 4 PDE3 entries, or 2 PDE4 entries in MMU format version 3, flags 8, subDeviceId 1, pasid 0xffffffff).
 #[inline(never)]
 pub(crate) fn set_page_directory(
     g: &mut Ga10xGpu,
@@ -2030,7 +2054,7 @@ pub(crate) fn set_page_directory(
     let mut p = [0u8; 0x20];
     let e = |_| EINVAL;
     fw::wr64(&mut p, 0, root).map_err(e)?;
-    fw::wr32(&mut p, 0x08, 4).map_err(e)?;
+    fw::wr32(&mut p, 0x08, if g.mem.v3 { 2 } else { 4 }).map_err(e)?;
     fw::wr32(&mut p, 0x0c, (1 << 3) | u32::from(sysmem)).map_err(e)?;
     fw::wr32(&mut p, 0x10, vas).map_err(e)?;
     fw::wr32(&mut p, 0x18, 1).map_err(e)?;

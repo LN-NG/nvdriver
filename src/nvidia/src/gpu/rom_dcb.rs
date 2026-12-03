@@ -121,7 +121,8 @@ pub enum DcbDeviceType {
     Lvds = 3,
     Sdi = 5,
     Dp = 6,
-    Eol = 0xf,
+    Eol = 0xe,
+    Skip = 0xf,
 }
 
 impl DcbDeviceType {
@@ -133,7 +134,8 @@ impl DcbDeviceType {
             3 => Some(Self::Lvds),
             5 => Some(Self::Sdi),
             6 => Some(Self::Dp),
-            0xf => Some(Self::Eol),
+            0xe => Some(Self::Eol),
+            0xf => Some(Self::Skip),
             _ => None,
         }
     }
@@ -174,7 +176,13 @@ impl Dcb4xDeviceEntry {
         }
     }
 
+    /// DCB 4.x type `0xe` terminates the display device table.
     pub const fn is_eol(&self) -> bool {
+        self.dev_type == 0xe
+    }
+
+    /// DCB 4.x type `0xf` marks a skipped display device entry.
+    pub const fn is_skip(&self) -> bool {
         self.dev_type == 0xf
     }
 
@@ -183,26 +191,33 @@ impl Dcb4xDeviceEntry {
     }
 }
 
-/// Unpacked DCB 4.x connector table entry (4 bytes) matching `_nv060138rm` (`connector_type`
-/// byte 0, `location` bits 16..19, `hotplug_mask` bits 20..23, `dp2tmds` bit 24).
+/// Unpacked DCB 4.x connector table entry (4 bytes) per the NVIDIA DCB 4.x specification:
+/// - bits `7:0`: `connector_type` (`0xff` = skip)
+/// - bits `11:8`: `location`
+/// - bits `12..=13` (A/B), `16..=17` (C/D), `24..=26` (E/F/G): `hotplug_mask` (bits `0..=6`)
+/// - bits `14..=15` (DPA/DPB), `18..=19` (DPC/DPD): `dp2tmds_dongle`
+/// - bits `30:28`: `lcd_id`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DcbConnectorEntry {
     pub connector_type: u8,
-    pub index: u8,
     pub location: u8,
     pub hotplug_mask: u8,
     pub dp2tmds_dongle: bool,
+    pub lcd_id: u8,
     pub raw: u32,
 }
 
 impl DcbConnectorEntry {
     pub const fn decode(raw: u32) -> Self {
+        let hotplug_mask =
+            (((raw >> 12) & 0x3) | (((raw >> 16) & 0x3) << 2) | (((raw >> 24) & 0x7) << 4)) as u8;
+        let dp2tmds_dongle = (((raw >> 14) & 0x3) | ((raw >> 18) & 0x3)) != 0;
         Self {
             connector_type: (raw & 0xff) as u8,
-            index: ((raw >> 8) & 0xf) as u8,
-            location: ((raw >> 16) & 0xf) as u8,
-            hotplug_mask: ((raw >> 20) & 0xf) as u8,
-            dp2tmds_dongle: ((raw >> 24) & 1) != 0,
+            location: ((raw >> 8) & 0xf) as u8,
+            hotplug_mask,
+            dp2tmds_dongle,
+            lcd_id: ((raw >> 28) & 0x7) as u8,
             raw,
         }
     }
@@ -388,12 +403,21 @@ mod tests {
         assert!(dev.boot_device);
         assert!(!dev.is_eol());
 
-        let conn = DcbConnectorEntry::decode(0x0121_0346);
+        // DCB 4.x connector entry: type=0x46 (DP), location=3 (bits 11:8), Hotplug C (bit 16)
+        let conn = DcbConnectorEntry::decode(0x0001_0346);
         assert_eq!(conn.connector_type, 0x46);
-        assert_eq!(conn.index, 3);
-        assert_eq!(conn.location, 1);
-        assert_eq!(conn.hotplug_mask, 2);
-        assert!(conn.dp2tmds_dongle);
+        assert_eq!(conn.location, 3);
+        assert_eq!(conn.hotplug_mask, 0x04);
+        assert!(!conn.dp2tmds_dongle);
+        assert_eq!(conn.lcd_id, 0);
+
+        // Hotplug A (bit 12), DP2DVI A (bit 14), Hotplug E (bit 24), LCDID=2 (bits 30:28)
+        let conn2 = DcbConnectorEntry::decode(0x2100_5161);
+        assert_eq!(conn2.connector_type, 0x61);
+        assert_eq!(conn2.location, 1);
+        assert_eq!(conn2.hotplug_mask, 0x11);
+        assert!(conn2.dp2tmds_dongle);
+        assert_eq!(conn2.lcd_id, 2);
 
         let i2c = DcbI2cEntry::decode(0x0505_0102);
         assert_eq!(i2c.write_port, 2);

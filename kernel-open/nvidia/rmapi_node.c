@@ -27,6 +27,7 @@
 #include <linux/poll.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
+#include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
@@ -40,6 +41,7 @@
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #include <asm/processor.h>
+#include <asm/set_memory.h>
 #include <asm/tsc.h>
 #endif
 #ifdef CONFIG_COMPAT
@@ -535,14 +537,20 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
  * src/nvidia/kernel/rmapi_memory.rs calls. Every function below runs under
  * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes; none
- * touches a device. The pages are ordinary kernel pages with the kernel's cached
- * attribute: the original also changes the page attributes for the uncached and
- * write-combined cache types and maps the pages for the GPU's DMA, neither is done here.
+ * touches a device. The pages are ordinary kernel pages. On x86 an allocation of the
+ * uncached or write-combined cache type gets an uncached kernel mapping and user mappings
+ * of its type, as the original's (nv_set_memory_type, nv_encode_caching); elsewhere it
+ * stays cached. Pinned user pages (0x71) whose range lies wholly in uncached user mappings of
+ * such allocations get uncached kernel and user mappings, those wholly in write-combined ones
+ * write-combined mappings; any other range that lies partly in them is refused
+ * (NV_ERR_INVALID_ADDRESS).
  *
  * An allocation lives while it has users: the RM object (until nv_rs_rmapi_os_free_pages)
  * and every file that carries a mapping context of it (until the file is released; the
- * original defers its nv_free_pages the same way). User mappings do not count: the page
- * references vm_insert_page took keep their pages after the record is gone. */
+ * original defers its nv_free_pages the same way), and every pinned-user-pages record whose
+ * range was pinned through a user mapping of it (until that record is destroyed). User
+ * mappings do not count: the page references vm_insert_page took keep their pages after the
+ * record is gone. */
 #define NV_RS_RMAPI_MEMORY_MAX_PAGES ((256ull << 20) >> PAGE_SHIFT)
 static u64 nv_rs_rmapi_memory_max_pages(void)
 {
@@ -570,6 +578,7 @@ static u64 nv_rs_rmapi_total_max_pages(void)
     u64 ram = (u64)totalram_pages();
     return ram - ram / 8;
 }
+#define NV_RS_STATUS_INSUFFICIENT_RESOURCES 0x1a
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1e
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1f
 #define NV_RS_STATUS_NO_MEMORY 0x51
@@ -582,6 +591,17 @@ bool nv_rs_alloc_reg_can_admit(u64 count, bool user_pinned, u64 pool_pages,
 bool nv_rs_alloc_reg_insert(void *alloc_ptr, u64 count, bool user_pinned, u64 *out_token);
 void *nv_rs_alloc_reg_find(u64 token);
 void *nv_rs_alloc_reg_retain(u64 token);
+bool nv_rs_alloc_reg_retain_ptr(void *alloc_ptr);
+/* The cache type of a range pinned for class 0x71 (PinnedRangeCache in src/nvidia/src/rmapi/alloc_registry.rs):
+ * NV_MEMORY_* 0, 1 or 2, or NV_RS_PINNED_RANGE_REFUSED. */
+#define NV_RS_PINNED_RANGE_REFUSED 0xffffffffu
+u64 nv_rs_pinned_area_bytes(u64 start, u64 end, u64 vm_start, u64 vm_end);
+u32 nv_rs_pinned_range_cache(u64 range_bytes, u64 uncached_bytes, u64 write_combined_bytes);
+/* The most allocations a range pinned for class 0x71 may lie in user mappings of, and the most it holds
+ * (PinnedSources in alloc_registry.rs); past it the range is refused with NV_ERR_INSUFFICIENT_RESOURCES. */
+#define NV_RS_PINNED_SOURCES_MAX 1024u
+bool nv_rs_pinned_sources_add(void **owners, u64 *owner_count, void **sources, u64 *source_count, u64 capacity,
+                              void *owner, void *const *held, u64 held_count);
 bool nv_rs_alloc_reg_mark_freed_and_put(u64 token, void **out_ptr);
 bool nv_rs_alloc_reg_put_ptr(void *alloc_ptr);
 void nv_rs_alloc_reg_for_each(void (*cb)(void *alloc_ptr, void *ctx), void *ctx);
@@ -597,6 +617,11 @@ struct nv_rs_rmapi_dma_map {
     struct device *dev;
     u32 gpu_id;
     u64 count;
+    /* The whole allocation mapped in one scatterlist (`sg_mapped`), as the original maps every allocation of more
+     * than one page (nv_dma_map_pages -> nv_dma_map_scatterlist). Otherwise each page is mapped on its own as it is
+     * first asked for. */
+    struct sg_table sgt;
+    bool sg_mapped;
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_rmapi_alloc {
@@ -604,9 +629,24 @@ struct nv_rs_rmapi_alloc {
     u32 cache;
     bool user_pinned;
     bool writable;
+    /* `cache` is uncached or write-combined and the kernel mapping of the pages was made uncached
+     * (nv_rs_sysmem_make_uncached): user mappings carry `cache`, the kernel mapping (vmap) is uncached as the
+     * original's for either type, and the pages get their write-back attribute back before they are freed or
+     * pooled. For pinned user pages (`user_pinned`, nv_rs_rmapi_os_lock_user_pages): every page of the range lies in
+     * a user mapping of such allocations, all of one type, which is `cache`; kernel and user mappings follow it and
+     * the pages' attribute stays their allocation's. */
+    bool kernel_uc;
+    /* Pinned user pages: the allocations of this node whose user mappings the range was pinned through, each once
+     * however many areas of the range map it and holding one use until this record is destroyed, so none restores
+     * write-back, pools or frees its pages while this record still pins and maps them. Never another pinned record
+     * (nv_rs_rmapi_pin_scan). */
+    struct nv_rs_rmapi_alloc **sources;
+    u64 source_count;
     void *kernel;
     struct page *pages[];
 };
+/* The user mappings of system memory (nv_rs_rmapi_mmap); vm_private_data is the allocation. */
+static const struct vm_operations_struct nv_rs_rmapi_vm_operations;
 static unsigned long nv_rs_rmapi_gpu_cache_flushes;
 static atomic64_t nv_rs_rmapi_kvalloc_live = ATOMIC64_INIT(0);
 
@@ -1487,6 +1527,31 @@ static void nv_rs_rmapi_trim_page_pools_on_client_close(void)
     nv_rs_rmapi_trim_page_pools((unsigned long)retain_pages);
 }
 
+/* The page-attribute changes of the original's nv_set_pages_array_type (580.178.04 nv-vm.c:106-128), which it has
+ * on x86 only (conftest-guarded set_pages_array_*). nv_rs_sysmem_make_uncached and nv_rs_sysmem_may_release
+ * (src/nvidia/kernel/rmapi_memory.rs) call them and decide what a failure means. set_pages_array_* take an int count:
+ * a larger allocation is never changed, so it has nothing to restore. */
+int nv_rs_sysmem_make_uncached(struct page **pages, u64 count);
+bool nv_rs_sysmem_may_release(struct page **pages, u64 count, bool kernel_uc);
+bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count);
+bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count);
+bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
+{
+#ifdef CONFIG_X86
+    return count <= INT_MAX && set_pages_array_uc(pages, (int)count) == 0;
+#else
+    return false;
+#endif
+}
+bool nv_rs_rmapi_os_pages_wb(struct page **pages, u64 count)
+{
+#ifdef CONFIG_X86
+    return count > INT_MAX || set_pages_array_wb(pages, (int)count) == 0;
+#else
+    return true;
+#endif
+}
+
 void *nv_rs_rmapi_kvzalloc(size_t size);
 void nv_rs_rmapi_kvfree(void *ptr);
 
@@ -1522,6 +1587,7 @@ u32 nv_rs_rmapi_os_add_context(s32 descriptor, u32 protection, u64 token, u64 pa
                                u32 caching);
 u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
                                 s32 descriptor, u64 *address);
+u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address);
 u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t length);
@@ -1599,14 +1665,61 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
 static void nv_rs_rmapi_dma_map_destroy(struct nv_rs_rmapi_dma_map *dm)
 {
     u64 i;
-    for (i = 0; i < dm->count; i++) {
-        if (dm->encoded[i]) {
-            dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
-                           PAGE_SIZE, DMA_BIDIRECTIONAL);
+    if (dm->sg_mapped) {
+        dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0);
+        sg_free_table(&dm->sgt);
+    } else {
+        for (i = 0; i < dm->count; i++) {
+            if (dm->encoded[i]) {
+                dma_unmap_page(dm->dev, (dma_addr_t)(dm->encoded[i] - 1),
+                               PAGE_SIZE, DMA_BIDIRECTIONAL);
+            }
         }
     }
     put_device(dm->dev);
     kvfree(dm);
+}
+
+/* NV_DMA_MAX_SEGMENT_SIZE (620.73.04 nv-linux.h:1059) */
+#define NV_RS_DMA_MAX_SEGMENT_SIZE 0x80000000u
+
+/* nv_dma_map_scatterlist (620.73.04 nv-dma.c:356-399): every page of the allocation in one scatterlist
+ * (NV_ALLOC_DMA_SUBMAP_SCATTERLIST, nv-linux.h:1060-1068), mapped with one dma_map_sg, and each page's DMA address
+ * read back from the DMA segments, which the mapping may have merged (nv_load_dma_map_scatterlist, nv-dma.c:327-354).
+ * Behind an IOMMU the allocation gets one IOVA range instead of one per page. False leaves nothing mapped and the
+ * caller maps page by page. Called with nv_rs_rmapi_alloc_lock held, on a record nobody else can see yet. */
+static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct page **pages)
+{
+    struct scatterlist *sg;
+    unsigned int i;
+    u64 off, page = 0;
+
+    /* nv_dma_map_pages (nv-dma.c:486-559) maps a single page without a scatterlist */
+    if (dm->count < 2 || dm->count > UINT_MAX)
+        return false;
+    if (sg_alloc_table_from_pages_segment(&dm->sgt, pages, (unsigned int)dm->count, 0,
+                                          (unsigned long)dm->count << PAGE_SHIFT,
+                                          NV_RS_DMA_MAX_SEGMENT_SIZE, GFP_KERNEL))
+        return false;
+    if (dma_map_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0)) {
+        sg_free_table(&dm->sgt);
+        return false;
+    }
+    for_each_sgtable_dma_sg(&dm->sgt, sg, i) {
+        for (off = 0; off < sg_dma_len(sg) && page < dm->count; off += PAGE_SIZE)
+            dm->encoded[page++] = (u64)sg_dma_address(sg) + off + 1;
+    }
+    if (page != dm->count) {
+        /* page-aligned segments cover every page; a table that does not is never used */
+        dma_unmap_sgtable(dm->dev, &dm->sgt, DMA_BIDIRECTIONAL, 0);
+        sg_free_table(&dm->sgt);
+        memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
+        return false;
+    }
+    dm->sg_mapped = true;
+    pr_debug("nvidia_rs: DMA map of %llu pages: %u CPU segments, %u DMA segments\n",
+             dm->count, dm->sgt.orig_nents, dm->sgt.nents);
+    return true;
 }
 
 static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
@@ -1644,12 +1757,23 @@ static struct nv_rs_rmapi_alloc *nv_rs_rmapi_alloc_find(u64 token)
     return nv_rs_alloc_reg_find(token);
 }
 
+/* The kernel mapping of an allocation of this node is the page's own linear address for one page, as
+ * nv_alloc_kernel_mapping returns at->page_table[pageIndex].virt_addr for it (580.178.04 nv.c:3730-3737), and a vmap
+ * otherwise. Pinned user pages are always vmapped, as the original vmaps user memory of any size (isUserAllocatedMem,
+ * nv.c:3722-3732): their kernel mapping carries the record's cache type, not the linear map's attribute. */
+static bool nv_rs_rmapi_kernel_is_vmap(const struct nv_rs_rmapi_alloc *alloc)
+{
+    return alloc->count > 1 || alloc->user_pinned;
+}
+
 static void nv_rs_rmapi_alloc_unmap(struct nv_rs_rmapi_alloc *alloc)
 {
-    if (alloc->kernel && alloc->count > 1)
+    if (alloc->kernel && nv_rs_rmapi_kernel_is_vmap(alloc))
         vunmap(alloc->kernel);
     alloc->kernel = NULL;
 }
+
+static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 count);
 
 /* Releases DMA maps, kernel mapping, OS page references, and the record itself
  * after Rust's AllocLedger has dropped its final reference. */
@@ -1660,6 +1784,14 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc)
     nv_rs_rmapi_alloc_unmap(alloc);
     if (alloc->user_pinned) {
         unpin_user_pages_dirty_lock(alloc->pages, alloc->count, alloc->writable);
+        /* Only now may the allocations the range was pinned through restore write-back, pool or free their pages.
+         * They are never pinned records themselves, so this does not recurse further. */
+        nv_rs_rmapi_put_sources(alloc->sources, alloc->source_count);
+    } else if (!nv_rs_sysmem_may_release(alloc->pages, alloc->count, alloc->kernel_uc)) {
+        /* nv_free_system_pages restores write-back first (580.178.04 nv-vm.c:619-620). Pages that may still be
+         * uncached are leaked: never pooled, never handed back to the page allocator. */
+        pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                            alloc->count);
     } else {
         int retain_mb = READ_ONCE(system_memory_pool_retain_mb);
         for (index = 0; index < alloc->count; index++) {
@@ -1682,15 +1814,136 @@ static void nv_rs_rmapi_alloc_put(struct nv_rs_rmapi_alloc *alloc)
         nv_rs_rmapi_alloc_destroy(alloc);
 }
 
+/* NV_PIN_USER_PAGES (580.178.04 nv-mm.h:53-59): pin_user_pages lost its vmas argument in 6.5. */
+#if defined(NV_RS_PIN_USER_PAGES_HAS_VMAS)
+#define nv_rs_pin_user_pages(start, nr_pages, gup_flags, pages) \
+    pin_user_pages(start, nr_pages, gup_flags, pages, NULL)
+#else
+#define nv_rs_pin_user_pages pin_user_pages
+#endif
+
+/* Drops the uses a pinned record holds of the allocations its range was pinned through (nv_rs_rmapi_pin_retain) and
+ * frees the list. */
+static void nv_rs_rmapi_put_sources(struct nv_rs_rmapi_alloc **sources, u64 count)
+{
+    while (count)
+        nv_rs_rmapi_alloc_put(sources[--count]);
+    kvfree(sources);
+}
+
+/* The allocation of this node a user area maps: nv_rs_rmapi_mmap sets vm_private_data, as the original sets
+ * NV_VMA_PRIVATE(vma) = at (580.178.04 nv-mmap.c:706). NULL for any other area. */
+static struct nv_rs_rmapi_alloc *nv_rs_rmapi_area_alloc(const struct vm_area_struct *vma)
+{
+    return vma->vm_ops == &nv_rs_rmapi_vm_operations ? vma->vm_private_data : NULL;
+}
+
+/* The NV_MEMORY_* type nv_rs_rmapi_mmap gives the user mappings of `alloc`: its cache type, write-combined (2) or
+ * uncached (1), when the kernel mapping of its pages was made uncached; cached (0) otherwise. */
+static u32 nv_rs_rmapi_user_cache(const struct nv_rs_rmapi_alloc *alloc)
+{
+    if (!alloc->kernel_uc)
+        return 0;
+    return alloc->cache == 2 ? 2 : 1;
+}
+
+/* The areas of [start, end) of `mm`, under the mmap lock the range was pinned under: they are the areas the pages were
+ * pinned through, and each area this node mapped holds its file, whose mapping context holds the allocation.
+ * `uncached` / `write_combined`: the bytes of the range inside uncached / write-combined user mappings of this node
+ * (nv_rs_rmapi_user_cache), summed over every area. `set`: NULL when no area maps an allocation of this node; else room
+ * for 2 * NV_RS_PINNED_SOURCES_MAX entries whose first `source_count` are the allocations a record pinned through these
+ * areas holds, each once (nv_rs_pinned_sources_add; the second half keeps the allocations seen). An allocation counts
+ * once however many of its areas the range covers (a mapping split by mprotect, a second mmap next to it), and a
+ * mapping of pinned user pages counts for the allocations that record holds, so a record never holds another record
+ * and teardown never recurses past one level. Returns 0, NV_RS_STATUS_INSUFFICIENT_RESOURCES when the range lies in
+ * mappings of more than NV_RS_PINNED_SOURCES_MAX allocations or would hold more, or NV_RS_STATUS_NO_MEMORY. */
+static u32 nv_rs_rmapi_pin_scan(struct mm_struct *mm, unsigned long start, unsigned long end, u64 *uncached,
+                                u64 *write_combined, void ***set, u64 *source_count)
+{
+    struct vm_area_struct *vma;
+    u64 owner_count = 0;
+    u32 status = 0;
+
+    *uncached = 0;
+    *write_combined = 0;
+    *set = NULL;
+    *source_count = 0;
+    for (vma = find_vma(mm, start); vma && vma->vm_start < end; vma = find_vma(mm, vma->vm_end)) {
+        struct nv_rs_rmapi_alloc *owner = nv_rs_rmapi_area_alloc(vma);
+        u32 type;
+        if (!owner)
+            continue;
+        /* the areas do not overlap, so neither sum exceeds the length of the range */
+        type = nv_rs_rmapi_user_cache(owner);
+        if (type == 2)
+            *write_combined += nv_rs_pinned_area_bytes(start, end, vma->vm_start, vma->vm_end);
+        else if (type == 1)
+            *uncached += nv_rs_pinned_area_bytes(start, end, vma->vm_start, vma->vm_end);
+        if (status)
+            continue;
+        if (!*set) {
+            *set = kvcalloc(2 * NV_RS_PINNED_SOURCES_MAX, sizeof(**set), GFP_KERNEL);
+            if (!*set) {
+                status = NV_RS_STATUS_NO_MEMORY;
+                continue;
+            }
+        }
+        if (!nv_rs_pinned_sources_add(*set + NV_RS_PINNED_SOURCES_MAX, &owner_count, *set, source_count,
+                                      NV_RS_PINNED_SOURCES_MAX, owner,
+                                      owner->user_pinned ? (void *const *)owner->sources : (void *const *)&owner,
+                                      owner->user_pinned ? owner->source_count : 1))
+            status = NV_RS_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return status;
+}
+
+/* Takes one use of each of the `count` allocations nv_rs_rmapi_pin_scan gathered in `set`, into `sources` (room for
+ * `count`), under the same mmap lock, whose areas keep them alive until then. Returns how many it took; fewer than
+ * `count` only if a use count is saturated. */
+static u64 nv_rs_rmapi_pin_retain(void *const *set, struct nv_rs_rmapi_alloc **sources, u64 count)
+{
+    u64 taken;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    for (taken = 0; taken < count && nv_rs_alloc_reg_retain_ptr(set[taken]); taken++)
+        sources[taken] = set[taken];
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return taken;
+}
+
 /* Pins `count` user-space 4 KiB pages starting at `address` for class 0x71
  * (NV01_MEMORY_SYSTEM_OS_DESCRIPTOR) so UVM/GPU page tables can reference their physical
- * addresses directly. */
+ * addresses directly.
+ *
+ * As os_lock_user_pages (580.178.04 os-mlock.c:216-309) the pages are pinned under the mmap lock, and a range that
+ * cannot be pinned is refused with NV_ERR_INVALID_ADDRESS. The original looks at nothing else and maps every pinned
+ * range uncached (nv_register_user_pages, nv.c:3390): write-back pages get uncached mappings, and once the
+ * allocation a range was pinned through is freed (nv_free_system_pages restores write-back, nv-vm.c:619-620;
+ * 620.73.04 hands freed pages to its pool, nv-vm.c:962-963) the pinned record maps pages that are write-back again
+ * or belong to another allocation. Here:
+ * - a range that lies wholly in uncached user mappings of this node's allocations whose kernel mapping was made
+ *   uncached gets uncached kernel and user mappings; one that lies wholly in write-combined user mappings of them gets
+ *   write-combined kernel (vmap) and user mappings, the type of the user mappings it was pinned through; any other
+ *   range cached ones (PinnedRangeCache). The pages' attribute in the linear map stays their allocation's (UC- for
+ *   both types, as the original's nv_set_memory_type makes it, nv-vm.c:583-584);
+ * - a range that lies partly in such mappings and partly in other memory, or in both uncached and write-combined
+ *   ones, is refused with NV_ERR_INVALID_ADDRESS: no one mapping type fits all its pages;
+ * - the record holds every allocation of this node it was pinned through until it is destroyed, so none restores
+ *   write-back, pools or frees its pages first. It holds each of them once, however many areas of the range map it
+ *   and through however many mappings of pinned records, and takes one use of each; a range that lies in user
+ *   mappings of more than NV_RS_PINNED_SOURCES_MAX allocations, or would hold more, is refused with
+ *   NV_ERR_INSUFFICIENT_RESOURCES (0x1a; the original has no such list, so no such refusal). */
 u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *token)
 {
     struct nv_rs_rmapi_alloc *alloc;
-    u64 pinned = 0;
+    struct nv_rs_rmapi_alloc **sources = NULL;
+    void **set = NULL;
+    struct mm_struct *mm = current->mm;
+    unsigned long start = (unsigned long)address, end;
+    u64 pinned = 0, uncached = 0, write_combined = 0, source_count = 0, taken = 0;
     u64 pool;
     u64 tok = 0;
+    u32 cache = NV_RS_PINNED_RANGE_REFUSED, status = NV_RS_STATUS_INVALID_ADDRESS;
     bool ok;
     unsigned int gup_flags = writable ? FOLL_WRITE : 0;
 #ifdef FOLL_LONGTERM
@@ -1698,7 +1951,7 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     gup_flags |= FOLL_LONGTERM;
 #endif
 
-    if (!count || !token || (address & (PAGE_SIZE - 1)))
+    if (!count || !token || !mm || (address & (PAGE_SIZE - 1)))
         return NV_RS_STATUS_INVALID_ARGUMENT;
     pool = nv_rs_sysmem_pool_len();
     mutex_lock(&nv_rs_rmapi_alloc_lock);
@@ -1712,29 +1965,56 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
     if (!alloc)
         return NV_RS_STATUS_NO_MEMORY;
 
+    /* The mmap lock also keeps the areas the pages were pinned through for the scan below. */
+    mmap_read_lock(mm);
     while (pinned < count) {
         u64 remain = count - pinned;
-        int chunk = remain > 1024 ? 1024 : (int)remain;
-        int got = pin_user_pages_fast((unsigned long)(address + (pinned << PAGE_SHIFT)),
-                                      chunk, gup_flags, &alloc->pages[pinned]);
-        if (got <= 0) {
-            if (pinned > 0)
-                unpin_user_pages(alloc->pages, pinned);
-            kvfree(alloc);
-            return NV_RS_STATUS_INVALID_ADDRESS;
-        }
+        unsigned long chunk = remain > 1024 ? 1024 : (unsigned long)remain;
+        long got = nv_rs_pin_user_pages((unsigned long)(address + (pinned << PAGE_SHIFT)),
+                                        chunk, gup_flags, &alloc->pages[pinned]);
+        if (got <= 0)
+            break;
         pinned += (u64)got;
+    }
+    if (pinned == count) {
+        /* every page is mapped, so [start, end) is a valid user range */
+        end = start + (unsigned long)(count << PAGE_SHIFT);
+        status = nv_rs_rmapi_pin_scan(mm, start, end, &uncached, &write_combined, &set, &source_count);
+        cache = nv_rs_pinned_range_cache(count << PAGE_SHIFT, uncached, write_combined);
+        if (cache == NV_RS_PINNED_RANGE_REFUSED)
+            status = NV_RS_STATUS_INVALID_ADDRESS;
+        if (!status && source_count) {
+            sources = kvmalloc_array(source_count, sizeof(*sources), GFP_KERNEL);
+            if (!sources)
+                status = NV_RS_STATUS_NO_MEMORY;
+            else if ((taken = nv_rs_rmapi_pin_retain(set, sources, source_count)) != source_count)
+                status = NV_RS_STATUS_INVALID_ADDRESS;
+        }
+    }
+    mmap_read_unlock(mm);
+    kvfree(set);
+    if (status) {
+        if (pinned > 0)
+            unpin_user_pages(alloc->pages, pinned);
+        nv_rs_rmapi_put_sources(sources, taken);
+        kvfree(alloc);
+        return status;
     }
 
     alloc->count = count;
-    alloc->cache = 0;
+    alloc->cache = cache;
+    /* uncached or write-combined: every page lies in user mappings of that type (nv_rs_rmapi_user_cache) */
+    alloc->kernel_uc = cache != 0;
     alloc->user_pinned = true;
     alloc->writable = writable;
+    alloc->sources = sources;
+    alloc->source_count = source_count;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     ok = nv_rs_alloc_reg_insert(alloc, count, true, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
         unpin_user_pages(alloc->pages, count);
+        nv_rs_rmapi_put_sources(sources, source_count);
         kvfree(alloc);
         return NV_RS_STATUS_NO_MEMORY;
     }
@@ -1791,12 +2071,27 @@ u32 nv_rs_rmapi_os_alloc_pages(u64 count, u64 page, bool contiguous, u32 cache, 
     }
     alloc->count = count;
     alloc->cache = cache;
+    /* nv_alloc_system_pages: not cached -> nv_set_memory_type(at, NV_MEMORY_UNCACHED) (580.178.04 nv-vm.c:583-584).
+     * If that fails the allocation stays cached everywhere, user mappings included. */
+    if (cache != 0) {
+        int uc = nv_rs_sysmem_make_uncached(alloc->pages, count);
+        if (uc < 0) {
+            pr_warn_ratelimited("nvidia_rs: leaking %llu pages whose cached attribute could not be restored\n",
+                                count);
+            kvfree(alloc);
+            return NV_RS_STATUS_NO_MEMORY;
+        }
+        alloc->kernel_uc = uc == 0;
+    }
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     ok = nv_rs_alloc_reg_insert(alloc, count, false, &tok);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     if (!ok) {
-        for (index = 0; index < count; index++)
-            __free_page(alloc->pages[index]);
+        /* as on free: pages that may still be uncached are leaked */
+        if (nv_rs_sysmem_may_release(alloc->pages, count, alloc->kernel_uc)) {
+            for (index = 0; index < count; index++)
+                __free_page(alloc->pages[index]);
+        }
         kvfree(alloc);
         return NV_RS_STATUS_NO_MEMORY;
     }
@@ -1822,8 +2117,31 @@ void nv_rs_rmapi_os_free_pages(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr);
 }
 
+/* nv_vmap (580.178.04 nv-vm.c:634-656), which nv_alloc_kernel_mapping asks for a cached mapping only for
+ * NV_MEMORY_CACHED (nv.c:3762-3763): PAGE_KERNEL_NOCACHE for pages whose kernel mapping was made uncached, the
+ * write-combined allocation's own vmap included (nv_vmap has no write-combined protection). Pinned user pages whose
+ * range lies wholly in write-combined user mappings are mapped write-combined instead, the type of those mappings;
+ * the original maps every pinned range PAGE_KERNEL_NOCACHE (nv_register_user_pages, nv.c:3390). */
+static pgprot_t nv_rs_rmapi_kernel_prot(const struct nv_rs_rmapi_alloc *alloc)
+{
+#ifdef CONFIG_X86
+    if (alloc->kernel_uc)
+        return alloc->user_pinned && alloc->cache == 2 ? pgprot_writecombine(PAGE_KERNEL) : PAGE_KERNEL_NOCACHE;
+#endif
+    return PAGE_KERNEL;
+}
+
+/* The kernel mapping nv_alloc_kernel_mapping makes of the whole allocation (nv_rs_rmapi_kernel_is_vmap). Called with
+ * nv_rs_rmapi_alloc_lock held. */
+static void *nv_rs_rmapi_kernel_map_pages(struct nv_rs_rmapi_alloc *alloc)
+{
+    if (!nv_rs_rmapi_kernel_is_vmap(alloc))
+        return page_address(alloc->pages[0]);
+    return vmap(alloc->pages, alloc->count, VM_MAP, nv_rs_rmapi_kernel_prot(alloc));
+}
+
 /* nv_alloc_kernel_mapping of the whole allocation: the page's own address for one page,
- * vmap for more. */
+ * vmap for more and for pinned user pages. */
 u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -1834,14 +2152,54 @@ u32 nv_rs_rmapi_os_kernel_map(u64 token, u64 size)
     if (!alloc || size > alloc->count << PAGE_SHIFT) {
         rc = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!alloc->kernel) {
-        alloc->kernel = alloc->count == 1 ? page_address(alloc->pages[0])
-                                          : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+        alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
         if (!alloc->kernel)
             rc = NV_RS_STATUS_NO_MEMORY;
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
 }
+
+#ifdef NV_RS_PCI_TEST_EDU
+/* EDU guest test only (tests/vm/edu_adapter_test.c): the kernel mapping of an allocation, NULL before one is made,
+ * so the test can read the cache mode of its page-table entries. */
+void *nv_rs_rmapi_os_kernel_address(u64 token);
+void *nv_rs_rmapi_os_kernel_address(u64 token)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    void *kernel = NULL;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (alloc)
+        kernel = alloc->kernel;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return kernel;
+}
+
+/* EDU guest test only: how many entries the list of allocations the pinned record `token` holds has (`sources`,
+ * nv_rs_rmapi_pin_scan), and in `*of_source` how many of them are the allocation `source`. U64_MAX for a token that
+ * is no pinned record. */
+u64 nv_rs_rmapi_os_pinned_sources(u64 token, u64 source, u64 *of_source);
+u64 nv_rs_rmapi_os_pinned_sources(u64 token, u64 source, u64 *of_source)
+{
+    struct nv_rs_rmapi_alloc *alloc, *held;
+    u64 count = U64_MAX, index;
+
+    *of_source = 0;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    held = nv_rs_rmapi_alloc_find(source);
+    if (alloc && alloc->user_pinned) {
+        count = alloc->source_count;
+        for (index = 0; index < count; index++)
+            if (held && alloc->sources[index] == held)
+                (*of_source)++;
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return count;
+}
+#endif
 
 void nv_rs_rmapi_os_kernel_unmap(u64 token)
 {
@@ -1873,9 +2231,7 @@ u32 nv_rs_rmapi_os_kernel_write(u64 token, u64 offset, const u8 *bytes, size_t l
             rc = NV_RS_STATUS_INVALID_ARGUMENT;
         } else {
             if (!alloc->kernel) {
-                alloc->kernel = alloc->count == 1
-                                    ? page_address(alloc->pages[0])
-                                    : vmap(alloc->pages, alloc->count, VM_MAP, PAGE_KERNEL);
+                alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
                 if (!alloc->kernel)
                     rc = NV_RS_STATUS_NO_MEMORY;
             }
@@ -1903,7 +2259,8 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
     return rc;
 }
 
-/* Resolves (and lazily IOMMU/DMA-maps) one 4 KiB page of a system-memory allocation for `gpu_id`. */
+/* Resolves one 4 KiB page of a system-memory allocation for `gpu_id`. The first request for a GPU DMA-maps the whole
+ * allocation (nv_rs_rmapi_dma_map_whole); when that fails, each page is mapped as it is first asked for. */
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -1949,10 +2306,11 @@ u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
         dm->dev = dev;
         dm->gpu_id = gpu_id;
         dm->count = alloc->count;
+        (void)nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
         if (!nv_rs_dma_reg_insert(alloc, gpu_id, dev, dm)) {
             mutex_unlock(&nv_rs_rmapi_alloc_lock);
-            put_device(dev);
-            kvfree(dm);
+            /* drops the mapping and the device reference */
+            nv_rs_rmapi_dma_map_destroy(dm);
             return NV_RS_STATUS_NO_MEMORY;
         }
     }
@@ -2069,14 +2427,13 @@ static bool nv_rs_rmapi_context_on_gpu(const struct nv_rs_rmapi_file *context, u
     return node->live && node->gpu_id == gpu_id;
 }
 
-/* Attaches a BAR0 IO mapping context (0xc361 VOLTA_USERMODE_A or 0x90e6
- * GF100_SUBDEVICE_MASTER) to a device-node file and returns BAR0 + offset. */
-u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
-                                s32 descriptor, u64 *address)
+/* An uncached IO mapping of registers in BAR0 or BAR1 for a device-node file. */
+static u32 nv_rs_rmapi_map_io(u32 gpu_id, bool bar1, u64 offset, u64 length, bool write_only,
+                              s32 descriptor, u64 *address)
 {
     struct file *target;
     struct nv_rs_rmapi_file *context;
-    u64 io_phys = 0;
+    u64 io_phys = 0, user_addr;
     u32 status = 0;
     if (!address || !length || ((offset | length) & ~PAGE_MASK))
         return NV_RS_STATUS_INVALID_ARGUMENT;
@@ -2089,8 +2446,10 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else if (!nv_rs_gpu_slot_validate_bar0((u32)context->gpu, context->generation,
-                                             offset, length, &io_phys)) {
+    } else if (bar1 ? !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation, offset,
+                                                    length, offset, &io_phys, &user_addr)
+                    : !nv_rs_gpu_slot_validate_bar0((u32)context->gpu, context->generation, offset,
+                                                    length, &io_phys)) {
         status = NV_RS_STATUS_INVALID_ARGUMENT;
     } else {
         int rc;
@@ -2107,6 +2466,20 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
     }
     fput(target);
     return status;
+}
+
+/* Attaches a BAR0 IO mapping context (0xc361 VOLTA_USERMODE_A or 0x90e6
+ * GF100_SUBDEVICE_MASTER) to a device-node file and returns BAR0 + offset. */
+u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_only,
+                                s32 descriptor, u64 *address)
+{
+    return nv_rs_rmapi_map_io(gpu_id, false, offset, length, write_only, descriptor, address);
+}
+
+/* The same for the doorbell page in BAR1 (Hopper and later). */
+u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address)
+{
+    return nv_rs_rmapi_map_io(gpu_id, true, offset, length, true, descriptor, address);
 }
 
 /* Attaches a BAR1 video-memory IO mapping context (0x40 video memory / USERD) to a
@@ -2977,10 +3350,12 @@ static const struct vm_operations_struct nv_rs_rmapi_vm_operations = {
  * whose page references keep them alive while mapped.
  *
  * Differences from the original: a private mapping is refused with EINVAL (the original
- * turns it into a shared one by setting VM_SHARED afterwards); the pages are always mapped
- * cached (the original applies the allocation's cache type to the protection, after
- * changing the pages' kernel attributes at allocation); a read-only context is applied
- * before the pages are inserted, not after.
+ * turns it into a shared one by setting VM_SHARED afterwards); the allocation's cache type
+ * is applied only when its kernel mapping was made uncached (for pinned user pages: when
+ * their range maps such allocations, all of one type, which the record's mappings take),
+ * otherwise the pages are mapped cached; pinned user pages of write-combined mappings are
+ * mapped write-combined, not uncached; a read-only context is applied before the pages
+ * are inserted, not after.
  *
  * The context is immutable once valid and holds a use of the allocation until the file is
  * released, so nothing is locked here. */
@@ -3122,8 +3497,23 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
         nv_rs_vm_flags_clear(vma, VM_WRITE | VM_MAYWRITE);
         vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);
     }
+    /* nvidia_mmap: nv_encode_caching(at->cache_type) before nvidia_mmap_sysmem (580.178.04 nv-mmap.c:328-394,
+     * 699-708; 620.73.04 nv-mmap.c:346-363 uses pgprot_writecombine / pgprot_noncached as here). The type is the
+     * one nv_rs_rmapi_pin_scan counts this area as. */
+    switch (nv_rs_rmapi_user_cache(alloc)) {
+    case 2:
+        vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+        break;
+    case 1:
+        vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+        break;
+    default:
+        break;
+    }
     nv_rs_vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
     vma->vm_ops = &nv_rs_rmapi_vm_operations;
+    /* NV_VMA_PRIVATE(vma) = at (580.178.04 nv-mmap.c:706); read by nv_rs_rmapi_area_alloc */
+    vma->vm_private_data = alloc;
     for (index = mapping.page_index; index < mapping.page_index + pages; index++) {
         /* On failure the caller removes the area and with it the pages inserted so far. */
         if (vm_insert_page(vma, address, alloc->pages[index]))

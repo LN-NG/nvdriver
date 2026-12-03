@@ -919,11 +919,55 @@ pub const PMGR_PWR_LIMIT_MIN_MW: u32 = 150_000;
 pub const PMGR_PWR_LIMIT_DEFAULT_MW: u32 = 300_000;
 pub const PMGR_PWR_LIMIT_MAX_MW: u32 = 300_000;
 
-/// 0x2080e61e `_nv058597rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`,
-/// 12 bytes): validates policy index (`<= 0x12`), client index, and `[min, max]` mW bounds
-/// (or `0xffff_ffff` reset when `client_idx != 0xfe`) and updates `limit_mw_slot`.
+/// Power policy envelope in milliwatts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PwrLimits {
+    pub min_mw: u32,
+    pub default_mw: u32,
+    pub max_mw: u32,
+}
+
+pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: PMGR_PWR_LIMIT_MIN_MW,
+    default_mw: PMGR_PWR_LIMIT_DEFAULT_MW,
+    max_mw: PMGR_PWR_LIMIT_MAX_MW,
+};
+
+/// Tegra194 Jetson AGX Xavier (`GV11B`) SoC power envelope (`10 W`..`30 W`, `15 W` default).
+pub const GV11B_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 10_000,
+    default_mw: 15_000,
+    max_mw: 30_000,
+};
+
+/// Returns the power policy envelope for `[arch, imp, rev]`.
+pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
+    if arch[0] == 0x150 && arch[1] == 0xb {
+        GV11B_PWR_LIMITS
+    } else {
+        GV100_PWR_LIMITS
+    }
+}
+
+/// Architecture-aware `0x2080a618` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes).
 #[inline(never)]
-pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
+    let st = pmgr_pwr_policy_info(params);
+    if st == status::OK {
+        put(params, 0x03f0, limits.min_mw);
+        put(params, 0x03f4, limits.default_mw);
+        put(params, 0x03f8, limits.max_mw);
+    }
+    st
+}
+
+/// Architecture-aware `0x2080e61e` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`).
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_set_for_limits(
+    limits: PwrLimits,
+    limit_mw_slot: &mut u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -934,13 +978,44 @@ pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut
     }
     let req_mw = get(params, 4);
     if req_mw == 0xffff_ffff && client_idx != 0xfe {
-        *limit_mw_slot = PMGR_PWR_LIMIT_DEFAULT_MW;
+        *limit_mw_slot = limits.default_mw;
         return status::OK;
     }
-    if !(PMGR_PWR_LIMIT_MIN_MW..=PMGR_PWR_LIMIT_MAX_MW).contains(&req_mw) {
+    if !(limits.min_mw..=limits.max_mw).contains(&req_mw) {
         return status::INVALID_ARGUMENT;
     }
     *limit_mw_slot = req_mw;
+    status::OK
+}
+
+/// 0x2080e61e `_nv058597rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET`,
+/// 12 bytes): validates policy index (`<= 0x12`), client index, and `[min, max]` mW bounds
+/// (or `0xffff_ffff` reset when `client_idx != 0xfe`) and updates `limit_mw_slot`.
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_limit_arb_input_set_for_limits(GV100_PWR_LIMITS, limit_mw_slot, params)
+}
+
+#[inline(never)]
+fn resolved_limit_mw(limit_mw: u32, default_mw: u32) -> u32 {
+    if limit_mw == 0 {
+        default_mw
+    } else {
+        limit_mw
+    }
+}
+
+/// Architecture-aware `0x2080a61d` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET`).
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_arb_input_get_for_limits(
+    limits: PwrLimits,
+    limit_mw: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(params, 4, resolved_limit_mw(limit_mw, limits.default_mw));
     status::OK
 }
 
@@ -948,16 +1023,7 @@ pub fn pmgr_pwr_policy_limit_arb_input_set(limit_mw_slot: &mut u32, params: &mut
 /// 12 bytes): returns the active arbitrated input limit in mW.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_arb_input_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    if params.len() < 12 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let mw = if limit_mw == 0 {
-        PMGR_PWR_LIMIT_DEFAULT_MW
-    } else {
-        limit_mw
-    };
-    put(params, 4, mw);
-    status::OK
+    pmgr_pwr_policy_limit_arb_input_get_for_limits(GV100_PWR_LIMITS, limit_mw, params)
 }
 
 /// 0x2080a61d with default 300,000 mW limit.
@@ -966,20 +1032,25 @@ pub fn pmgr_pwr_policy_limit_arb_input_get(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_policy_limit_arb_input_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
+/// Architecture-aware `0x2080a61f` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`).
+#[inline(never)]
+pub fn pmgr_pwr_policy_limit_get_for_limits(
+    limits: PwrLimits,
+    limit_mw: u32,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(params, 4, resolved_limit_mw(limit_mw, limits.default_mw));
+    status::OK
+}
+
 /// 0x2080a61f `_nv058598rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_OUTPUT_GET`,
 /// 8 bytes): returns the active power policy limit in mW.
 #[inline(never)]
 pub fn pmgr_pwr_policy_limit_get_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    let mw = if limit_mw == 0 {
-        PMGR_PWR_LIMIT_DEFAULT_MW
-    } else {
-        limit_mw
-    };
-    put(params, 4, mw);
-    status::OK
+    pmgr_pwr_policy_limit_get_for_limits(GV100_PWR_LIMITS, limit_mw, params)
 }
 
 /// 0x2080a61f with default 300,000 mW limit.
@@ -988,9 +1059,13 @@ pub fn pmgr_pwr_policy_limit_get(params: &mut [u8]) -> NvStatus {
     pmgr_pwr_policy_limit_get_mw(PMGR_PWR_LIMIT_DEFAULT_MW, params)
 }
 
-/// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).
+/// Architecture-aware `0x2080a61a` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`).
 #[inline(never)]
-pub fn pmgr_pwr_policy_control_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
+pub fn pmgr_pwr_policy_control_for_limits(
+    limits: PwrLimits,
+    limit_mw: u32,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 4432 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -999,13 +1074,18 @@ pub fn pmgr_pwr_policy_control_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus 
     put(params, 0x0c, 0xff);
     put(params, 0x10, if mask != 0 { mask } else { 0x10 });
     put(params, 0x204, 0x3);
-    let mw = if limit_mw == 0 {
-        PMGR_PWR_LIMIT_DEFAULT_MW
-    } else {
-        limit_mw
-    };
-    put(params, 0x208, mw);
+    put(
+        params,
+        0x208,
+        resolved_limit_mw(limit_mw, limits.default_mw),
+    );
     status::OK
+}
+
+/// 0x2080a61a `_nv058592rm` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_CONTROL`, 4432 bytes).
+#[inline(never)]
+pub fn pmgr_pwr_policy_control_mw(limit_mw: u32, params: &mut [u8]) -> NvStatus {
+    pmgr_pwr_policy_control_for_limits(GV100_PWR_LIMITS, limit_mw, params)
 }
 
 /// 0x2080a61a with default 300,000 mW limit.
@@ -1676,5 +1756,49 @@ mod tests {
         assert_eq!(parse_pmgr_pwr_limit_mw(&[0u8; 4]), None);
         assert_eq!(parse_clk_info_v2_khz(&[0u8; 4]), (None, None));
         assert_eq!(parse_perf_util_v2_pct(&[0u8; 32]), (None, None));
+    }
+
+    #[test]
+    fn gv11b_power_limits_enforce_xavier_envelope() {
+        let gv11b = pwr_limits_for_arch([0x150, 0xb, 0xa2]);
+        assert_eq!(gv11b, GV11B_PWR_LIMITS);
+        assert_eq!(pwr_limits_for_arch([0x140, 0, 0xa1]), GV100_PWR_LIMITS);
+
+        let mut info = [0u8; 8620];
+        assert_eq!(
+            pmgr_pwr_policy_info_for_limits(gv11b, &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x03f0), 10_000);
+        assert_eq!(get(&info, 0x03f4), 15_000);
+        assert_eq!(get(&info, 0x03f8), 30_000);
+
+        let mut slot = gv11b.default_mw;
+        let mut req = [0u8; 12];
+        put(&mut req, 4, 25_000);
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(gv11b, &mut slot, &mut req),
+            status::OK
+        );
+        assert_eq!(slot, 25_000);
+
+        put(&mut req, 4, 5_000);
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(gv11b, &mut slot, &mut req),
+            status::INVALID_ARGUMENT
+        );
+        put(&mut req, 4, 40_000);
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(gv11b, &mut slot, &mut req),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(slot, 25_000);
+
+        put(&mut req, 4, 0xffff_ffff);
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(gv11b, &mut slot, &mut req),
+            status::OK
+        );
+        assert_eq!(slot, 15_000);
     }
 }

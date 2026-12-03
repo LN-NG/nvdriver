@@ -1552,6 +1552,18 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Hardware: a CPU mapping of the doorbell page in BAR1 (Hopper and later), byte `offset` into it. There its write
+    /// stays behind the client's earlier writes to BAR1 (USERD, pushbuffer), which a write to BAR0 can overtake inside
+    /// the GPU. An error: there is none, use the BAR0 one.
+    fn map_doorbell(
+        &mut self,
+        _gpu: u32,
+        _offset: u64,
+        _length: u64,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
@@ -1649,6 +1661,8 @@ pub enum Backing {
         offset: u64,
         bytes: u64,
         write_only: bool,
+        /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
+        bar1: bool,
     },
     /// Pages of the operating system.
     System {

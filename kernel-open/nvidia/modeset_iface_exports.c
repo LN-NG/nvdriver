@@ -23,6 +23,10 @@ extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_devic
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_validate_alloc_swap_group(u64 address, u32 size, const u32 *head_masks);
 extern int nv_rs_nvkms_validate_free_device(u64 address, u32 size, u32 device_handle);
+extern int nv_rs_nvkms_validate_query_disp(u64 address, u32 size, u8 device_exists,
+                                           u32 disp_handle, u32 num_disps);
+extern int nv_rs_nvkms_validate_query_framelock(u64 address, u32 size, u32 framelock_handle,
+                                                u32 num_framelocks);
 extern int nv_rs_nvkms_validate_get_next_event(u64 address, u32 size);
 extern int nv_rs_nvkms_validate_free_swap_group(u64 address, u32 size, u32 device_handle,
                                                 u32 swap_group_handle);
@@ -33,7 +37,8 @@ extern void nv_rs_nvkms_ownership_release_device(u64 file_id, u32 device_handle)
 extern void nv_rs_nvkms_ownership_release_file(u64 file_id);
 extern int nv_rs_nvkms_validate_fbcon_disabled_userspace(u64 address, u32 size, u8 device_exists);
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
-                                              u64 memory_size, u64 *out_aligned_size);
+                                              u64 memory_size, u64 page_size,
+                                              u64 *out_aligned_size);
 extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 page_size,
                                                    u64 *out_pages_count);
 
@@ -50,6 +55,8 @@ EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_device);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_event_interest);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_alloc_swap_group);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_free_device);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_query_disp);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_query_framelock);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_get_next_event);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_free_swap_group);
 EXPORT_SYMBOL(nv_rs_nvkms_ownership_grab);

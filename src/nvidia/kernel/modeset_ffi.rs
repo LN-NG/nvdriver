@@ -599,6 +599,46 @@ pub extern "C" fn nv_rs_nvkms_validate_free_device(
     }
 }
 
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_DISP`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_query_disp(
+    address: u64,
+    size: u32,
+    device_exists: u8,
+    disp_handle: u32,
+    num_disps: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_query_disp(
+        address,
+        size,
+        device_exists != 0,
+        disp_handle,
+        num_disps,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_QUERY_FRAMELOCK`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_query_framelock(
+    address: u64,
+    size: u32,
+    framelock_handle: u32,
+    num_framelocks: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_query_framelock(
+        address,
+        size,
+        framelock_handle,
+        num_framelocks,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
 /// FFI entry point for `nvidia_rs_modeset.ko`: validates `NVKMS_IOCTL_GET_NEXT_EVENT`.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_nvkms_validate_get_next_event(address: u64, size: u32) -> i32 {
@@ -694,16 +734,23 @@ pub extern "C" fn nv_rs_nvkms_validate_fbcon_disabled_userspace(
 }
 
 /// FFI entry point for `nvidia_rs_drm.ko`: validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY`
-/// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms` implementation.
+/// via the unit-tested `nv_rs_core::drm::validate_gem_alloc_nvkms_with_page_size` implementation.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_drm_validate_gem_alloc_nvkms(
     modeset_enabled: u8,
     pad0: u16,
     pad1: u32,
     memory_size: u64,
+    page_size: u64,
     out_aligned_size: *mut u64,
 ) -> i32 {
-    match nv_rs_core::drm::validate_gem_alloc_nvkms(modeset_enabled != 0, pad0, pad1, memory_size) {
+    match nv_rs_core::drm::validate_gem_alloc_nvkms_with_page_size(
+        modeset_enabled != 0,
+        pad0,
+        pad1,
+        memory_size,
+        page_size,
+    ) {
         Ok(aligned) => {
             if !out_aligned_size.is_null() {
                 unsafe { *out_aligned_size = aligned };

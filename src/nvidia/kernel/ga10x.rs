@@ -877,6 +877,14 @@ impl Ga10xGpu {
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
         self.gr_global_size[9] = fecs;
+        ga10x_gsp::note(
+            self.pci,
+            b"GR0 global buffers: bundle CB, pagepool, attribute CB, RTV CB\0",
+            self.gr_global_size[3],
+            self.gr_global_size[4],
+            self.gr_global_size[5],
+            self.gr_global_size[6],
+        );
         if fecs != 0 {
             self.gr_global_pa[9] = self.sys.alloc(fecs)?;
         }
@@ -928,7 +936,7 @@ impl Ga10xGpu {
         );
         Ok(())
     }
-    /// Turing: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
+    /// Turing and GB20x: `NV2080_CTRL_CMD_CE_UPDATE_CLASS_DB` (0x20802a06, `stubbedCeMask` u32) on GSP-RM's internal
     /// subdevice, as NVIDIA's kernel side does when it loads its copy engines (`kceStateLoad_GP100` ->
     /// `kceTopLevelPceLceMappingsUpdate_IMPL` -> `kceUpdateClassDB_KERNEL`, `kernel_ce.c:618`): the copy engines
     /// without a physical engine are not exposed. A refusal leaves every copy engine of `engineCaps` exposed.
@@ -942,7 +950,7 @@ impl Ga10xGpu {
         }
         ga10x_gsp::note(
             self.pci,
-            b"tu: CE class DB (stubbed CE mask, status, error), engineCaps[0]\0",
+            b"CE class DB (stubbed CE mask, status, error), engineCaps[0]\0",
             u64::from(self.mem.ce_stubbed),
             u64::from(r.unwrap_or(u32::MAX)),
             r.err().unwrap_or(0) as u64,
@@ -957,8 +965,15 @@ impl Ga10xGpu {
             return Err(ENODEV);
         }
         self.mem.init(self.pci, info, pci.bar[1], pci.bar_len[1])?;
-        self.mem.turing =
-            self.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+        self.mem.v3 = self.boot_id().arch_family().map(|f| f.mmu_format())
+            == Some(nv_rs_core::gpu::chip_arch::MmuFormat::Ver3);
+        self.mem.ce_class_db = matches!(
+            self.boot_id().arch_family(),
+            Some(
+                nv_rs_core::gpu::chip_arch::ArchFamily::Turing
+                    | nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2
+            )
+        );
         ga10x_gsp::note(
             self.pci,
             b"heap split: user video memory to, kernel-side from, to\0",
@@ -972,7 +987,7 @@ impl Ga10xGpu {
         self.gr_buffer_info()?;
         self.device_info()?;
         self.init_telemetry();
-        if self.mem.turing {
+        if self.mem.ce_class_db {
             self.ce_class_db();
             let valid = self
                 .runlist_valid
@@ -987,7 +1002,7 @@ impl Ga10xGpu {
             );
             ga10x_gsp::note(
                 self.pci,
-                b"tu: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
+                b"runlists COPY0, COPY1, COPY4; copy engines not exposed (mask)\0",
                 u64::from(self.runlist[9]),
                 u64::from(self.runlist[0xa]),
                 u64::from(self.runlist[0xd]),

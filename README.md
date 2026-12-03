@@ -129,7 +129,7 @@ For a step-by-step distro install guide (Ubuntu/Debian, Arch/CachyOS, Fedora, Ni
 
 ### Build & Validate
 ```sh
-# Build nvidia_rs.ko and run the 34-step unit, oracle, QEMU guest & kernel-hygiene gate
+# Build nvidia_rs.ko and run the 36-step unit, oracle, QEMU guest & kernel-hygiene gate
 sh tools/validate_all.sh
 
 # ARM64 / SBC PCIe build (RK3588, Ampere Altra, Apple Silicon Linux)

@@ -119,6 +119,9 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
             ArchFamily::Pascal => Some(0xb069),
             _ => Some(class),
         },
+        // Tegra194 GV11B NVDEC (15480000.nvdec) and NVENC (154c0000.nvenc) are
+        // Host1x SoC engines outside 17000000.gpu, not discrete BAR0 engines.
+        0xc3b0 | 0xc3b7 if (arch[0] >> 4) == 0x15 => None,
         other => Some(other),
     }
 }
@@ -131,10 +134,24 @@ pub fn records(stage: Stage) -> impl Iterator<Item = (u32, u32)> {
 }
 
 /// Architecture-aware class database records (Maxwell, Pascal, Volta).
+///
+/// Pascal GP102..GP108 (`arch[0] == 0x130 && arch[1] != 0`) expose both `PASCAL_DMA_COPY_B`
+/// (`0xc1b5`) and `PASCAL_DMA_COPY_A` (`0xc0b5`) on active copy engines (Nouveau `ce/gp102.c`,
+/// stock GP102 `#371`/`#424`). Appending `(0xc0b5, engine)` contiguously lets adjacent-dedup
+/// class lists emit it once while `engine_object` accepts `0xc0b5` on any non-stubbed CE.
 pub fn records_for_arch(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = (u32, u32)> {
-    records(stage).filter_map(move |(class, engine)| {
+    let base = records(stage).filter_map(move |(class, engine)| {
         map_class_for_arch(arch, class).map(|mapped| (mapped, engine))
-    })
+    });
+    let extra_c0b5 = (arch[0] == 0x130 && arch[1] != 0)
+        .then(move || {
+            records(stage)
+                .filter(|(class, _)| *class == 0xc3b5)
+                .map(|(_, engine)| (0xc0b5, engine))
+        })
+        .into_iter()
+        .flatten();
+    base.chain(extra_c0b5)
 }
 
 /// `gpuGetClassList` `_nv030463rm` with a list buffer and every engine accepted: writes the
@@ -293,5 +310,78 @@ mod tests {
         assert_eq!(map_class_for_arch([0x1a0, 0, 0], 0xc3c0), Some(0xcdc0));
         assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3c0), Some(0xcec0));
         assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3b5), Some(0xcab5));
+    }
+
+    #[test]
+    fn gp102_class_list_and_records_expose_both_pascal_dma_copy_a_and_b() {
+        // GP102 (#371): present CE mask 0x0f (CE0..CE3 active, CE4..CE8 stubbed).
+        let stage = Stage::Loaded(PRESENT, 0x1f0);
+        let mut list = [0u8; 800];
+        let count = class_list_for_arch([0x130, 2, 0xa1], stage, 200, &mut list)
+            .expect("GP102 class list must succeed");
+        let classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
+        assert_eq!(classes.iter().filter(|&&c| c == 0xc1b5).count(), 1);
+
+        let records: Vec<(u32, u32)> = records_for_arch([0x130, 2, 0xa1], stage).collect();
+        for lce in 0..4u32 {
+            assert!(records.contains(&(0xc0b5, ENGINE_COPY | lce)));
+            assert!(records.contains(&(0xc1b5, ENGINE_COPY | lce)));
+        }
+        for lce in 4..9u32 {
+            assert!(!records.contains(&(0xc0b5, ENGINE_COPY | lce)));
+            assert!(!records.contains(&(0xc1b5, ENGINE_COPY | lce)));
+        }
+
+        // All CEs stubbed: neither copy class is exposed.
+        let count_none = class_list_for_arch(
+            [0x130, 2, 0xa1],
+            Stage::Loaded(PRESENT, 0x1ff),
+            200,
+            &mut list,
+        )
+        .expect("stubbed-CE class list must succeed");
+        let classes_none: Vec<u32> = (0..count_none as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(!classes_none.contains(&0xc0b5));
+        assert!(!classes_none.contains(&0xc1b5));
+
+        // GP100 exposes 0xc0b5 once and does not expose 0xc1b5.
+        let count_gp100 =
+            class_list_for_arch([0x130, 0, 0xa1], Stage::Swept(PRESENT), 200, &mut list)
+                .expect("GP100 class list must succeed");
+        let gp100_classes: Vec<u32> = (0..count_gp100 as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert_eq!(gp100_classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
+        assert!(!gp100_classes.contains(&0xc1b5));
+    }
+
+    #[test]
+    fn gv11b_filters_discrete_bar0_media_engines() {
+        let mut list = [0u8; 800];
+        let count = class_list_for_arch([0x150, 0xb, 0xa2], Stage::Swept(ABSENT), 200, &mut list)
+            .expect("GV11B class list must succeed");
+        let gv11b_classes: Vec<u32> = (0..count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        for expected in [0xc3c0, 0xc397, 0x902d, 0xc3b5, 0xc36f, 0xc361, 0xc369] {
+            assert!(gv11b_classes.contains(&expected), "missing {expected:#x}");
+        }
+        assert!(!gv11b_classes.contains(&0xc3b0));
+        assert!(!gv11b_classes.contains(&0xc3b7));
+        assert!(!gv11b_classes.contains(&0x73));
+
+        let gv100_count =
+            class_list_for_arch([0x140, 0, 0xa1], Stage::Swept(ABSENT), 200, &mut list)
+                .expect("GV100 class list must succeed");
+        let gv100_classes: Vec<u32> = (0..gv100_count as usize)
+            .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        assert!(gv100_classes.contains(&0xc3b0));
+        assert!(gv100_classes.contains(&0xc3b7));
     }
 }

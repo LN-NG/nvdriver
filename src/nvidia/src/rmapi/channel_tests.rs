@@ -381,6 +381,8 @@ impl Engine for RecordingEngine {
 pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
+    /// Where the doorbell page is in BAR1; `None`: only in BAR0.
+    pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
 }
@@ -468,6 +470,17 @@ impl OsMemory for TestOs {
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
         Ok(0xec00_0000 + offset)
+    }
+    fn map_doorbell(
+        &mut self,
+        _: u32,
+        offset: u64,
+        _length: u64,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        self.bar1_doorbell
+            .map(|base| base + offset)
+            .ok_or(status::NOT_SUPPORTED)
     }
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
         self.stored.insert((pages, offset), bytes.to_vec());
@@ -4445,6 +4458,132 @@ fn gp102_channel_zero_maps_userd_with_default_flags() {
 }
 
 #[test]
+fn gp102_allocates_pascal_dma_copy_a_under_grouped_and_direct_channels() {
+    use crate::rmapi::providers::class_db::DisplayFuse;
+    use crate::rmapi::providers::kernel_ce::CeMapping;
+
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1320_00a1, 0x1b06_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    facts.swept = true;
+    facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 0 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::default_for_arch([0x130, 2, 0xa1]).unwrap());
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    let client = world.client;
+    world.populate(client);
+
+    let (rc, reply) = world.control(DEVICE, gpu::CMD_CLASS_LIST, &[0u8; 804]);
+    assert_eq!(rc, 0);
+    let count = word(&reply, 0) as usize;
+    let classes: Vec<u32> = (0..count).map(|i| word(&reply, 4 + i * 4)).collect();
+    assert_eq!(classes.iter().filter(|&&c| c == 0xc0b5).count(), 1);
+    assert_eq!(classes.iter().filter(|&&c| c == 0xc1b5).count(), 1);
+
+    // Grouped 0xc06f channel under 0xa06c: 0xc1c0 compute + 0xc0b5 GRCE0 (#369, #424).
+    world.compute_group(TSG, SHARE);
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let compute_obj = 0x5c00_0018;
+    let copy_obj = 0x5c00_0019;
+    assert_eq!(
+        world
+            .alloc(CH0, compute_obj, channel::CLASS_COMPUTE_PASCAL_B, &[0; 16])
+            .0,
+        0
+    );
+    let mut query = vec![0u8; 16];
+    put(&mut query, 0, compute_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &query);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc1c0, 0xc1c0, 1)
+    );
+    assert_eq!(
+        world
+            .alloc(
+                CH0,
+                copy_obj,
+                channel::CLASS_COPY_PASCAL_A,
+                &copy_params(0, 0)
+            )
+            .0,
+        0
+    );
+    put(&mut query, 0, copy_obj);
+    let (rc, reply) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &query);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc0b5, 0xc0b5, 9)
+    );
+
+    // Direct 0xc06f channel under DEVICE: 0xc0b5 on async CE2 (runlist 5 on GP102) (#424).
+    let direct_ch = CH0 + 1;
+    let direct_copy = 0x5c00_0030;
+    let stubbed_copy = 0x5c00_0031;
+    world.engine.ce2_runlist = Some(5);
+    let mut direct_params = ChannelParams::workload(1, NOTIFIER, 0);
+    direct_params.space = SPACE;
+    direct_params.userd = 0;
+    direct_params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                direct_ch,
+                channel::CLASS_CHANNEL_PASCAL,
+                &direct_params.bytes()
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                direct_ch,
+                direct_copy,
+                channel::CLASS_COPY_PASCAL_A,
+                &copy_params(0, 2)
+            )
+            .0,
+        0
+    );
+    let ch = world
+        .node
+        .classes
+        .channels
+        .channel(client, direct_ch)
+        .unwrap();
+    assert!(ch.runlist_set);
+    assert_eq!(ch.runlist, 5);
+    put(&mut query, 0, direct_copy);
+    let (rc, reply) = world.control(direct_ch, channel::CMD_CLASS_ENGINE_ID, &query);
+    assert_eq!(
+        (rc, word(&reply, 4), word(&reply, 8), word(&reply, 12)),
+        (0, 0xc0b5, 0xc0b5, 11)
+    );
+
+    // Stubbed CE4 must still be rejected with NV_ERR_INVALID_CLASS (0x22).
+    assert_eq!(
+        world
+            .alloc(
+                direct_ch,
+                stubbed_copy,
+                channel::CLASS_COPY_PASCAL_A,
+                &copy_params(0, 4)
+            )
+            .0,
+        status::INVALID_CLASS.0
+    );
+}
+
+#[test]
 fn register_windows_usermode_and_subdevice_master() {
     let mut world = World::new();
     let client = world.client;
@@ -4522,6 +4661,47 @@ fn register_windows_usermode_and_subdevice_master() {
             &mut [],
         );
         assert_eq!((rc, word(&out, 24)), (0, 0));
+    }
+}
+
+/// `NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`: the doorbell is mapped from BAR1 where there is one, else from BAR0.
+#[test]
+fn usermode_doorbell_in_bar1() {
+    for (bar1_mapping, bar1_doorbell, expected) in [
+        (1u8, Some(0xd000_0000u64), 0xd000_0000u64),
+        (0, Some(0xd000_0000), 0xec81_0000),
+        (1, None, 0xec81_0000),
+    ] {
+        let mut world = World::new();
+        world.os.bar1_doorbell = bar1_doorbell;
+        let usermode = 0x5c00_0080;
+        assert_eq!(
+            world
+                .alloc(SUBDEVICE, usermode, 0xc761, &[bar1_mapping, 0])
+                .0,
+            0
+        );
+        let mut map = [0u8; 0x38];
+        put(&mut map, 0, world.client);
+        put(&mut map, 4, SUBDEVICE);
+        put(&mut map, 8, usermode);
+        map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        put(&mut map, 48, 5);
+        let (rc, out, _) = world.call(
+            &world.who.clone(),
+            escape::RM_MAP_MEMORY,
+            true,
+            &map,
+            &[],
+            &mut [],
+        );
+        assert_eq!((rc, word(&out, 40)), (0, 0));
+        assert_eq!(
+            u64::from_le_bytes(out[32..40].try_into().unwrap()),
+            expected
+        );
+        // a register mapping either way: uncached
+        assert_eq!((word(&out, 44) >> 23) & 7, 6);
     }
 }
 
@@ -4727,6 +4907,86 @@ fn gv11b_channel_and_engine_lifecycle_succeeds() {
     assert_eq!(world.free(usermode_obj), 0);
     assert_eq!(world.free(copy_obj), 0);
     assert_eq!(world.free(compute_obj), 0);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+}
+
+#[test]
+fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gv11b()).unwrap();
+    node.gpu_open(0).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.populate(client);
+    world.engine.kernel.channel_blocks = 0b11;
+
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, NOTIFIER, SHARE))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(TSG, CH1, &ChannelParams::workload(1, 0, SHARE))
+            .0,
+        0
+    );
+
+    let obj_3d = 0x5c00_0060;
+    let obj_2d = 0x5c00_0061;
+    let obj_comp = 0x5c00_0062;
+    let obj_bad = 0x5c00_0063;
+    assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    assert_eq!(world.alloc(CH0, obj_2d, channel::CLASS_TWOD, &[]).0, 0);
+    assert_eq!(
+        world
+            .alloc(CH1, obj_comp, channel::CLASS_COMPUTE, &[0; 16])
+            .0,
+        0
+    );
+    assert_eq!(
+        world.alloc(CH0, obj_bad, 0xc097, &[]).0,
+        status::NOT_SUPPORTED.0
+    );
+
+    let gr_allocs: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-alloc "))
+        .map(|s| s.ends_with("first=1"))
+        .collect();
+    assert_eq!(gr_allocs, vec![true, false, false]);
+
+    assert_eq!(world.free(obj_3d), 0);
+    assert_eq!(world.free(obj_2d), 0);
+    assert_eq!(world.free(obj_comp), 0);
+    let gr_frees: Vec<bool> = world
+        .engine
+        .take()
+        .into_iter()
+        .filter(|s| s.starts_with("gr-free "))
+        .map(|s| s.ends_with("last=1"))
+        .collect();
+    assert_eq!(gr_frees, vec![false, false, true]);
+
     assert_eq!(world.free(CH1), 0);
     assert_eq!(world.free(CH0), 0);
     assert_eq!(world.free(TSG), 0);

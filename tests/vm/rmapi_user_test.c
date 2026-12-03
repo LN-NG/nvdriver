@@ -320,7 +320,8 @@ int main(void)
     CHECK(make(fd, client, hsub, 0, 0xa0e0, NULL) == 0x56);
     CHECK(make(fd, client, hsub, 0x5c000027, 0x90e7, NULL) == 0);
     CHECK(make(fd, client, hsub, 0x5c000028, 0xc361, NULL) == 0);
-    CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0);
+    CHECK(make(fd, client, hsub, 0x5c000029, 0x90e6, NULL) == 0 &&
+          make(fd, client, hsub, 0x5c00002a, 0x9096, NULL) == 0);
     memset(words, 0xa5, 16);
     CHECK(control(fd, client, 0x5c000029, 0x90e60101, words, 16, &status) == 0 && status == 0);
     CHECK(words[0] == 0x100 && words[1] == 0x02003000 && words[2] == 0x02003000 && words[3] == 0x00400000);

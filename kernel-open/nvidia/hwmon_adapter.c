@@ -46,7 +46,7 @@ extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
 struct nv_rs_hwmon_slot {
     bool in_use;
     u32 gpu_id;
-    struct pci_dev *pdev;
+    struct device *dev;
     struct device *hwmon_dev;
     struct mutex poll_lock;
     spinlock_t sample_lock;
@@ -357,23 +357,23 @@ static struct attribute *nv_rs_hwmon_extra_attrs[] = {
 };
 ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);
 
-int nv_rs_hwmon_register(struct pci_dev *pdev)
+int nv_rs_hwmon_register_dev(struct device *dev, u32 gpu_id)
 {
-    u32 gpu_id;
     int i;
     struct nv_rs_hwmon_slot *slot = NULL;
     struct device *hwmon;
 
-    if (!pdev)
+    if (!dev)
         return -EINVAL;
-    gpu_id = nv_rs_hwmon_gpu_id(pdev);
 
     mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        if (!nv_rs_hwmon_slots[i].in_use) {
-            slot = &nv_rs_hwmon_slots[i];
-            break;
+        if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].dev == dev) {
+            mutex_unlock(&nv_rs_hwmon_lock);
+            return -EEXIST;
         }
+        if (!slot && !nv_rs_hwmon_slots[i].in_use)
+            slot = &nv_rs_hwmon_slots[i];
     }
     if (!slot) {
         mutex_unlock(&nv_rs_hwmon_lock);
@@ -384,7 +384,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     spin_lock_init(&slot->sample_lock);
     slot->mirror_seq = 0;
     slot->gpu_id = gpu_id;
-    slot->pdev = pdev;
+    slot->dev = dev;
     /* Start with valid_mask = 0 (-ENODATA for every sensor) until live telemetry
      * arrives; never publish fabricated placeholder readings (#141). */
     slot->has_poll = false;
@@ -403,13 +403,13 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     atomic_set(&slot->pstate, 0);
 
     slot->in_use = true;
-    hwmon = hwmon_device_register_with_info(&pdev->dev, "nvdriver", slot,
+    hwmon = hwmon_device_register_with_info(dev, "nvdriver", slot,
                                             &nv_rs_hwmon_chip_info,
                                             nv_rs_hwmon_extra_groups);
     if (IS_ERR(hwmon)) {
         int err = PTR_ERR(hwmon);
         slot->in_use = false;
-        slot->pdev = NULL;
+        slot->dev = NULL;
         slot->gpu_id = 0;
         mutex_unlock(&nv_rs_hwmon_lock);
         return err;
@@ -422,18 +422,18 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
     return 0;
 }
 
-void nv_rs_hwmon_unregister(struct pci_dev *pdev)
+void nv_rs_hwmon_unregister_dev(struct device *dev)
 {
     int i;
-    if (!pdev)
+    if (!dev)
         return;
 
     mutex_lock(&nv_rs_hwmon_lock);
     for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
-        if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].pdev == pdev) {
+        if (nv_rs_hwmon_slots[i].in_use && nv_rs_hwmon_slots[i].dev == dev) {
             struct device *hwmon = nv_rs_hwmon_slots[i].hwmon_dev;
             nv_rs_hwmon_slots[i].hwmon_dev = NULL;
-            nv_rs_hwmon_slots[i].pdev = NULL;
+            nv_rs_hwmon_slots[i].dev = NULL;
             WRITE_ONCE(nv_rs_hwmon_slots[i].gpu_id, 0);
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
@@ -445,6 +445,19 @@ void nv_rs_hwmon_unregister(struct pci_dev *pdev)
         }
     }
     mutex_unlock(&nv_rs_hwmon_lock);
+}
+
+int nv_rs_hwmon_register(struct pci_dev *pdev)
+{
+    if (!pdev)
+        return -EINVAL;
+    return nv_rs_hwmon_register_dev(&pdev->dev, nv_rs_hwmon_gpu_id(pdev));
+}
+
+void nv_rs_hwmon_unregister(struct pci_dev *pdev)
+{
+    if (pdev)
+        nv_rs_hwmon_unregister_dev(&pdev->dev);
 }
 
 void nv_rs_hwmon_update(u32 gpu_id,

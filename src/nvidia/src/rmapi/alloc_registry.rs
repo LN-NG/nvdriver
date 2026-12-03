@@ -163,6 +163,27 @@ impl AllocLedger {
         0
     }
 
+    /// Retains a use of the allocation whose C pointer is `ptr`, freed by its RM object or not, for a range of user
+    /// memory pinned (class 0x71) through a user mapping of it: the pinned record keeps the allocation, and with it
+    /// the pages' cache attribute and their place outside the page pool, until the record is destroyed
+    /// ([`AllocLedger::put_ptr`]). The caller knows the record exists because the user mapping holds its file, whose
+    /// mapping context holds a use. `false` if no record has `ptr` or its count is saturated.
+    pub fn retain_ptr(&self, slots: &mut [Option<AllocRecord>], ptr: usize) -> bool {
+        if ptr == 0 {
+            return false;
+        }
+        for rec in slots.iter_mut().flatten() {
+            if rec.ptr == ptr {
+                let Some(next) = rec.users.checked_add(1) else {
+                    return false;
+                };
+                rec.users = next;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Marks the live allocation named by `token` as `freed` and drops the RM-object
     /// reference. A second call for the same `token` is a safe no-op (`ptr = 0, destroy = false`).
     pub fn mark_freed_and_put(
@@ -377,6 +398,59 @@ mod tests {
         assert!(!ledger.put_ptr(&mut slots, 0x1000)); // second put_ptr is a safe no-op
         assert_eq!(ledger.total_pages(), 0);
         assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    /// CodeRabbit on #388: a range pinned (class 0x71) through a user mapping of an allocation holds a use of it, so
+    /// releasing the allocation's RM object and then its mapping file does not destroy it (restore write-back, pool or
+    /// free its pages) while the pinned record still maps and pins them. It goes when the pinned record does.
+    #[test]
+    fn pinned_record_keeps_the_allocation_it_was_pinned_through() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        let (source, pinned) = (0x1000, 0x2000);
+
+        // class 0x3e allocation (RM object), mapped through a file context
+        let source_token = ledger.insert(&mut slots, source, 16, false).unwrap();
+        assert_eq!(ledger.retain_live(&mut slots, source_token), source);
+        // class 0x71 record pinned through that mapping: it holds the allocation
+        let pinned_token = ledger.insert(&mut slots, pinned, 16, true).unwrap();
+        assert!(ledger.retain_ptr(&mut slots, source));
+
+        // RM object freed, then the mapping's file released: the allocation stays
+        assert!(!ledger.mark_freed_and_put(&mut slots, source_token).destroy);
+        assert!(!ledger.put_ptr(&mut slots, source));
+        assert_eq!(ledger.total_pages(), 32);
+        assert_eq!(ledger.find_live(&slots, source_token), 0);
+
+        // the pinned record goes (unpin first), then it drops its use: the allocation is destroyed now
+        let released = ledger.mark_freed_and_put(&mut slots, pinned_token);
+        assert_eq!(
+            released,
+            ReleaseResult {
+                ptr: pinned,
+                destroy: true
+            }
+        );
+        assert!(ledger.put_ptr(&mut slots, source));
+        assert_eq!(ledger.total_pages(), 0);
+        assert_eq!(ledger.user_pinned_pages(), 0);
+    }
+
+    #[test]
+    fn retain_ptr_needs_a_record_and_a_free_count() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        assert!(!ledger.retain_ptr(&mut slots, 0));
+        assert!(!ledger.retain_ptr(&mut slots, 0x1000));
+        ledger.insert(&mut slots, 0x1000, 1, false).unwrap();
+        if let Some(rec) = slots.iter_mut().flatten().next() {
+            rec.users = u32::MAX;
+        }
+        assert!(!ledger.retain_ptr(&mut slots, 0x1000));
+        assert_eq!(
+            slots.iter().flatten().next().map(|rec| rec.users),
+            Some(u32::MAX)
+        );
     }
 
     #[test]
@@ -1143,6 +1217,584 @@ impl SysmemPagePool {
             self.head = 0;
         }
         Some(page)
+    }
+}
+
+/// The two attribute changes `rmapi_node.c` makes to the kernel mapping of one allocation's pages
+/// (`set_pages_array_uc` / `set_pages_array_wb` on x86). Each returns `false` when it failed.
+pub trait SysmemPageAttrs {
+    fn set_uncached(&mut self) -> bool;
+    fn set_write_back(&mut self) -> bool;
+}
+
+/// What became of the kernel mapping of a new allocation RM does not want cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SysmemUncached {
+    /// The kernel mapping is uncached; user and kernel mappings carry the allocation's cache type.
+    Uncached,
+    /// The change failed and was undone: the allocation stays cached everywhere.
+    Cached,
+    /// The change failed and could not be undone, so part of the pages may still be uncached:
+    /// they are never mapped cached, pooled or freed.
+    Leak,
+}
+
+/// `nv_set_memory_type(at, NV_MEMORY_UNCACHED)`, which the original's `nv_alloc_system_pages`
+/// applies to every allocation that is not `NV_MEMORY_CACHED` (580.178.04 nv-vm.c:583-584,
+/// nv-vm.c:106-128). The original ignores the result. Here a failure is undone, because
+/// `set_pages_array_uc` can fail after it changed the attribute of some pages (it releases only
+/// the memtype reservations), and a cached user mapping must not alias an uncached page.
+pub fn sysmem_make_uncached(attrs: &mut impl SysmemPageAttrs) -> SysmemUncached {
+    if attrs.set_uncached() {
+        SysmemUncached::Uncached
+    } else if attrs.set_write_back() {
+        SysmemUncached::Cached
+    } else {
+        SysmemUncached::Leak
+    }
+}
+
+/// `nv_set_memory_type(at, NV_MEMORY_WRITEBACK)` before the original frees the pages of an
+/// allocation that is not cached (580.178.04 nv-vm.c:619-620). `true`: the pages may go back to
+/// the page pool or the page allocator. `false`: their attribute could not be restored and they
+/// are leaked.
+pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> bool {
+    !kernel_uc || attrs.set_write_back()
+}
+
+/// The memory type of the kernel and user mappings of a range of user memory pinned for class 0x71
+/// (`nv_rs_rmapi_os_lock_user_pages`), from the user mappings of this driver's system memory the range lies in.
+///
+/// The original pins the range (os_lock_user_pages, 580.178.04 os-mlock.c:216-309) without looking at what maps it,
+/// and gives every pinned range `NV_MEMORY_UNCACHED` (nv_register_user_pages, nv.c:3390), so its kernel mapping is
+/// `PAGE_KERNEL_NOCACHE` (nv_alloc_kernel_mapping, nv.c:3762-3763) even over write-back pages. Here a range gets the
+/// memory type of the user mappings it was pinned through, and a range whose pages are not all mapped with one type
+/// is refused.
+///
+/// The pages' attribute in the kernel's linear mapping stays their allocation's: uncached (UC-) for an allocation of
+/// the uncached or the write-combined type, as the original's `nv_set_memory_type(at, NV_MEMORY_UNCACHED)` makes it
+/// for every type but `NV_MEMORY_CACHED` (580.178.04 nv-vm.c:583-584; 620.73.04 nv-vm.c:1056-1058). The pinned record
+/// changes only its own mappings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedRangeCache {
+    /// No byte lies in a user mapping of an allocation whose kernel mapping was made uncached: cached mappings.
+    Cached,
+    /// Every byte lies in uncached (UC-) user mappings: uncached kernel and user mappings.
+    Uncached,
+    /// Every byte lies in write-combined user mappings: write-combined kernel and user mappings, the type of the user
+    /// mappings the range was pinned through.
+    WriteCombined,
+    /// Any other mix of write-back, uncached and write-combined memory: one mapping type for the range would alias
+    /// some of its pages with a second type. The import is refused with NV_ERR_INVALID_ADDRESS, the status of a range
+    /// os_lock_user_pages cannot pin (os-mlock.c:298-304).
+    Mixed,
+}
+
+impl PinnedRangeCache {
+    /// From the length of the pinned range and the bytes of it inside uncached (`uncached_bytes`) and write-combined
+    /// (`write_combined_bytes`) user mappings of this driver's allocations ([`pinned_area_bytes`] summed over the
+    /// areas of the range, which do not overlap).
+    pub const fn of(range_bytes: u64, uncached_bytes: u64, write_combined_bytes: u64) -> Self {
+        match (uncached_bytes, write_combined_bytes) {
+            (0, 0) => Self::Cached,
+            (uncached, 0) if uncached == range_bytes => Self::Uncached,
+            (0, write_combined) if write_combined == range_bytes => Self::WriteCombined,
+            _ => Self::Mixed,
+        }
+    }
+
+    /// The `NV_MEMORY_*` cache type the pinned record keeps (`os/nv_memory_type.h:30-32`: `CACHED` 0, `UNCACHED` 1,
+    /// `WRITECOMBINED` 2); `None` for a refused range.
+    pub const fn memory_type(self) -> Option<u32> {
+        match self {
+            Self::Cached => Some(0),
+            Self::Uncached => Some(1),
+            Self::WriteCombined => Some(2),
+            Self::Mixed => None,
+        }
+    }
+}
+
+/// The bytes of the pinned range `[start, end)` inside the user area `[vm_start, vm_end)`.
+pub const fn pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64) -> u64 {
+    let low = if start > vm_start { start } else { vm_start };
+    let high = if end < vm_end { end } else { vm_end };
+    high.saturating_sub(low)
+}
+
+/// The allocations of this driver a range of user memory pinned for class 0x71 holds (`nv_rs_rmapi_os_lock_user_pages`),
+/// gathered from the user areas of the range that map one (`nv_rs_rmapi_pin_scan`). The record takes one use of each
+/// and drops it when it is destroyed.
+///
+/// The original keeps no such list: its record holds only the page references (os_lock_user_pages, 580.178.04
+/// os-mlock.c:216-309; 620.73.04 os-mlock.c:231-322). Here the record holds the allocations it was pinned through, so
+/// none restores write-back, pools or frees its pages while the record maps them, and it holds each of them once:
+///
+/// - an allocation whose user mapping is split into several areas (`mprotect` of part of it, a second `mmap` of it
+///   next to it) counts once, however many of its areas the range covers;
+/// - a user mapping of pinned user pages counts for the allocations that record holds, never for the record itself, so
+///   a record never holds another record and teardown never recurses. An allocation reached through several such
+///   mappings, or through one of them and a mapping of its own, counts once.
+///
+/// Counting every area of every mapping instead held an allocation once per area: a range across two areas of one
+/// mapping held it twice, and a record pinned through two areas of a mapping of that record held it four times, the
+/// list doubling with every level while the pinned pages stayed few.
+///
+/// Both sets are sorted and live in the caller's storage, whose length is the bound: a range that lies in user mappings
+/// of more allocations than that, or would hold more than that, is refused ([`PinnedSourcesFull`]). The list a record
+/// keeps, the uses it takes and the work to gather them stay bounded by it.
+pub struct PinnedSources<'a> {
+    /// The allocations whose user mappings the range lies in, pinned records included: an allocation seen again is
+    /// not looked at twice.
+    owners: &'a mut [usize],
+    owner_count: usize,
+    /// What the record holds: allocations, never pinned records.
+    sources: &'a mut [usize],
+    source_count: usize,
+}
+
+/// A pinned range would lie in user mappings of more allocations, or hold more, than [`PinnedSources`] has room for.
+/// `nv_rs_rmapi_os_lock_user_pages` refuses it with NV_ERR_INSUFFICIENT_RESOURCES (0x1a, "Ran out of a critical
+/// resource, other than memory", nvstatuscodes.h:55 in 580.178.04 and 620.73.04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedSourcesFull;
+
+impl<'a> PinnedSources<'a> {
+    /// The sets `owners[..owner_count]` and `sources[..source_count]` as earlier calls left them (both empty at
+    /// first). `None` if a count exceeds its storage.
+    pub fn new(
+        owners: &'a mut [usize],
+        owner_count: usize,
+        sources: &'a mut [usize],
+        source_count: usize,
+    ) -> Option<Self> {
+        if owner_count > owners.len() || source_count > sources.len() {
+            return None;
+        }
+        Some(Self {
+            owners,
+            owner_count,
+            sources,
+            source_count,
+        })
+    }
+
+    /// One user area of the range, which maps the allocation `owner`. `held`: what a record pinned through the area
+    /// holds for it, `[owner]` for an allocation, or the allocations a pinned record holds for a mapping of that
+    /// record. An owner already seen adds nothing.
+    pub fn add_area(&mut self, owner: usize, held: &[usize]) -> Result<(), PinnedSourcesFull> {
+        if !sorted_insert(self.owners, &mut self.owner_count, owner)? {
+            return Ok(());
+        }
+        for &source in held {
+            sorted_insert(self.sources, &mut self.source_count, source)?;
+        }
+        Ok(())
+    }
+
+    /// How many allocations the range lies in user mappings of.
+    pub fn owner_count(&self) -> usize {
+        self.owner_count
+    }
+
+    /// What the record holds, each allocation once.
+    pub fn sources(&self) -> &[usize] {
+        &self.sources[..self.source_count]
+    }
+}
+
+/// Inserts `value` into the sorted set `set[..*len]`: `Ok(true)` if it was added, `Ok(false)` if it was there already.
+fn sorted_insert(
+    set: &mut [usize],
+    len: &mut usize,
+    value: usize,
+) -> Result<bool, PinnedSourcesFull> {
+    let position = match set[..*len].binary_search(&value) {
+        Ok(_) => return Ok(false),
+        Err(position) => position,
+    };
+    if *len == set.len() {
+        return Err(PinnedSourcesFull);
+    }
+    let mut index = *len;
+    while index > position {
+        // `black_box` keeps LLVM from turning the shift into a `memmove` call (tools/check_kernel_module.py).
+        set[index] = core::hint::black_box(set[index - 1]);
+        index -= 1;
+    }
+    set[position] = value;
+    *len += 1;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod pinned_range_tests {
+    use super::*;
+
+    const PAGE: u64 = 4096;
+
+    /// What a user area of the range maps: memory that is no user mapping of an allocation of this node with an
+    /// uncached kernel mapping (anonymous memory, a cached allocation), or an uncached or write-combined user mapping
+    /// of one.
+    #[derive(Clone, Copy, Debug)]
+    enum Area {
+        WriteBack,
+        Uncached,
+        WriteCombined,
+    }
+    use Area::{Uncached as Uc, WriteBack as Wb, WriteCombined as Wc};
+
+    /// The decision for the range of `pages` from `start`, over `areas` laid end to end from `start`, each
+    /// (pages, what it maps), summed per type as `nv_rs_rmapi_pin_scan` sums them.
+    fn decide(start: u64, pages: u64, areas: &[(u64, Area)]) -> PinnedRangeCache {
+        let end = start + pages * PAGE;
+        let (mut vm_start, mut uncached, mut write_combined) = (start, 0, 0);
+        for &(area_pages, area) in areas {
+            let vm_end = vm_start + area_pages * PAGE;
+            let bytes = pinned_area_bytes(start, end, vm_start, vm_end);
+            match area {
+                Wb => {}
+                Uc => uncached += bytes,
+                Wc => write_combined += bytes,
+            }
+            vm_start = vm_end;
+        }
+        PinnedRangeCache::of(pages * PAGE, uncached, write_combined)
+    }
+
+    #[test]
+    fn range_inside_one_uncached_mapping_is_mapped_uncached() {
+        assert_eq!(
+            decide(0x10_0000, 16, &[(16, Uc)]),
+            PinnedRangeCache::Uncached
+        );
+        // a range inside a larger mapping counts only its own pages
+        assert_eq!(
+            pinned_area_bytes(
+                0x10_0000 + PAGE,
+                0x10_0000 + 3 * PAGE,
+                0x10_0000,
+                0x10_0000 + 16 * PAGE
+            ),
+            2 * PAGE
+        );
+        // two uncached allocations side by side
+        assert_eq!(
+            decide(0x10_0000, 32, &[(16, Uc), (16, Uc)]),
+            PinnedRangeCache::Uncached
+        );
+    }
+
+    /// CodeRabbit on #388: a range pinned through write-combined user mappings gets write-combined mappings, the type
+    /// of those source mappings, not uncached ones.
+    #[test]
+    fn range_inside_write_combined_mappings_is_mapped_write_combined() {
+        assert_eq!(
+            decide(0x10_0000, 16, &[(16, Wc)]),
+            PinnedRangeCache::WriteCombined
+        );
+        assert_eq!(
+            decide(0x10_0000, 1, &[(1, Wc)]),
+            PinnedRangeCache::WriteCombined
+        );
+        // two write-combined allocations side by side
+        assert_eq!(
+            decide(0x10_0000, 32, &[(16, Wc), (16, Wc)]),
+            PinnedRangeCache::WriteCombined
+        );
+    }
+
+    #[test]
+    fn range_of_write_back_memory_stays_cached() {
+        assert_eq!(
+            decide(0x10_0000, 16, &[(8, Wb), (8, Wb)]),
+            PinnedRangeCache::Cached
+        );
+    }
+
+    /// CodeRabbit on #388: a range across an uncached mapping and ordinary write-back memory must not get one
+    /// mapping type for the whole range. Either order, one page of overlap or many.
+    #[test]
+    fn range_across_uncached_and_write_back_memory_is_refused() {
+        for areas in [
+            &[(16, Wb), (16, Uc)][..],
+            &[(16, Uc), (16, Wb)][..],
+            &[(31, Wb), (1, Uc)][..],
+            &[(1, Uc), (30, Wb), (1, Uc)][..],
+        ] {
+            assert_eq!(
+                decide(0x10_0000, 32, areas),
+                PinnedRangeCache::Mixed,
+                "{areas:?}"
+            );
+        }
+    }
+
+    /// CodeRabbit on #388: write-combined memory shares a pinned range with neither write-back nor uncached memory.
+    /// Either order, one page of overlap or many, and all three types in one range.
+    #[test]
+    fn range_across_write_combined_and_other_memory_is_refused() {
+        for areas in [
+            &[(16, Wb), (16, Wc)][..],
+            &[(16, Wc), (16, Wb)][..],
+            &[(31, Wb), (1, Wc)][..],
+            &[(16, Uc), (16, Wc)][..],
+            &[(16, Wc), (16, Uc)][..],
+            &[(31, Wc), (1, Uc)][..],
+            &[(1, Uc), (30, Wc), (1, Uc)][..],
+            &[(10, Wb), (11, Uc), (11, Wc)][..],
+        ] {
+            assert_eq!(
+                decide(0x10_0000, 32, areas),
+                PinnedRangeCache::Mixed,
+                "{areas:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn areas_outside_the_range_do_not_count() {
+        let (start, end) = (0x10_0000, 0x10_0000 + 4 * PAGE);
+        assert_eq!(pinned_area_bytes(start, end, 0, start), 0);
+        assert_eq!(pinned_area_bytes(start, end, end, end + PAGE), 0);
+        assert_eq!(
+            pinned_area_bytes(start, end, start - PAGE, start + PAGE),
+            PAGE
+        );
+        assert_eq!(pinned_area_bytes(start, end, end - PAGE, u64::MAX), PAGE);
+        // an area of the other type just past the range does not make it mixed
+        assert_eq!(
+            decide(start, 4, &[(4, Uc), (4, Wc)]),
+            PinnedRangeCache::Uncached
+        );
+        assert_eq!(
+            decide(start, 4, &[(4, Wc), (4, Uc)]),
+            PinnedRangeCache::WriteCombined
+        );
+        // more bytes of one type than the range has cannot be mapped consistently either
+        assert_eq!(
+            PinnedRangeCache::of(4 * PAGE, 5 * PAGE, 0),
+            PinnedRangeCache::Mixed
+        );
+        assert_eq!(
+            PinnedRangeCache::of(4 * PAGE, 0, 5 * PAGE),
+            PinnedRangeCache::Mixed
+        );
+    }
+
+    /// The cache type the record keeps and `nv_rs_rmapi_os_lock_user_pages` maps with: the `NV_MEMORY_*` values.
+    #[test]
+    fn memory_types_are_the_nv_memory_values() {
+        assert_eq!(PinnedRangeCache::Cached.memory_type(), Some(0));
+        assert_eq!(PinnedRangeCache::Uncached.memory_type(), Some(1));
+        assert_eq!(PinnedRangeCache::WriteCombined.memory_type(), Some(2));
+        assert_eq!(PinnedRangeCache::Mixed.memory_type(), None);
+    }
+}
+
+#[cfg(test)]
+mod pinned_sources_tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    /// What `nv_rs_rmapi_pin_scan` gathers for a range over `areas`, each (the allocation the area maps, what a record
+    /// pinned through it holds), with one `nv_rs_pinned_sources_add` call per area as the C side makes them: a new
+    /// [`PinnedSources`] over the same storage each time. Room for `ROOM` allocations in each set. Returns the sources
+    /// storage, how many it holds and how many allocations the range lies in mappings of.
+    fn gather<const ROOM: usize>(
+        areas: &[(usize, &[usize])],
+    ) -> Result<([usize; ROOM], usize, usize), PinnedSourcesFull> {
+        let (mut owners, mut sources) = ([0usize; ROOM], [0usize; ROOM]);
+        let (mut owner_count, mut source_count) = (0, 0);
+        for &(owner, held) in areas {
+            let mut set =
+                PinnedSources::new(&mut owners, owner_count, &mut sources, source_count).unwrap();
+            set.add_area(owner, held)?;
+            owner_count = set.owner_count();
+            source_count = set.sources().len();
+        }
+        Ok((sources, source_count, owner_count))
+    }
+
+    /// CodeRabbit on #388: an allocation whose user mapping was split in two areas (mprotect of half of it), pinned
+    /// across both, is held once; a user mapping of that record split the same way and pinned across both areas again
+    /// holds it once, at any depth. Counting every area held it 2, 4, ... 2^depth times.
+    #[test]
+    fn split_mapping_pinned_twice_holds_each_allocation_once() {
+        const A: usize = 0xffff_8880_0001_0000;
+        let (sources, count, owners) = gather::<4>(&[(A, &[A]), (A, &[A])]).unwrap();
+        assert_eq!((&sources[..count], owners), (&[A][..], 1));
+        // each level: a record pinned through two areas of a mapping of the record before it
+        let mut held = [A];
+        for depth in 1..=40usize {
+            let record = 0xffff_8880_1000_0000 + depth * 0x1000;
+            let (sources, count, owners) =
+                gather::<4>(&[(record, &held[..]), (record, &held[..])]).unwrap();
+            assert_eq!((&sources[..count], owners), (&[A][..], 1), "depth {depth}");
+            held = [sources[0]];
+        }
+    }
+
+    /// Two records holding the same allocation, mapped side by side, and the allocation's own mapping between their
+    /// areas: each allocation once, whatever the order of the areas.
+    #[test]
+    fn allocation_reached_through_several_mappings_is_held_once() {
+        const A: usize = 0x1000;
+        const B: usize = 0x2000;
+        const C: usize = 0x3000;
+        const R1: usize = 0x10_0000;
+        const R2: usize = 0x20_0000;
+        let (sources, count, owners) = gather::<8>(&[
+            (R1, &[A, C]),
+            (B, &[B]),
+            (R2, &[C, A, B]),
+            (A, &[A]),
+            (R1, &[A, C]),
+            (B, &[B]),
+        ])
+        .unwrap();
+        // sorted, each once; four allocations mapped (A, B, R1, R2)
+        assert_eq!((&sources[..count], owners), (&[A, B, C][..], 4));
+    }
+
+    /// A record pinned through anonymous memory holds nothing; a range pinned through a mapping of it holds nothing
+    /// either, as before.
+    #[test]
+    fn mapping_of_record_holding_nothing_adds_nothing() {
+        let (_, count, owners) = gather::<4>(&[(0x10_0000, &[]), (0x10_0000, &[])]).unwrap();
+        assert_eq!((count, owners), (0, 1));
+    }
+
+    /// The bound: a range that would hold more allocations than there is room for, or lies in mappings of more
+    /// allocations than that, is refused; one that fills the room exactly is not, and an allocation already held
+    /// still fits a full set.
+    #[test]
+    fn range_past_the_bound_is_refused() {
+        let four: [(usize, &[usize]); 4] = [
+            (0x1000, &[0x1000]),
+            (0x2000, &[0x2000]),
+            (0x3000, &[0x3000]),
+            (0x4000, &[0x4000]),
+        ];
+        let (sources, count, _) = gather::<4>(&four).unwrap();
+        assert_eq!(&sources[..count], &[0x1000, 0x2000, 0x3000, 0x4000]);
+        let mut again: Vec<(usize, &[usize])> = four.to_vec();
+        again.push((0x2000, &[0x2000]));
+        assert!(gather::<4>(&again).is_ok());
+        again.push((0x5000, &[0x5000]));
+        assert_eq!(gather::<4>(&again), Err(PinnedSourcesFull));
+        // one record holding more than the room
+        assert_eq!(
+            gather::<4>(&[(0x10_0000, &[1, 2, 3, 4, 5])]),
+            Err(PinnedSourcesFull)
+        );
+        // mappings of more records than the room, all holding the same allocation
+        let records: [(usize, &[usize]); 5] = [
+            (0x10_0000, &[0x1000]),
+            (0x20_0000, &[0x1000]),
+            (0x30_0000, &[0x1000]),
+            (0x40_0000, &[0x1000]),
+            (0x50_0000, &[0x1000]),
+        ];
+        assert!(gather::<4>(&records[..4]).is_ok());
+        assert_eq!(gather::<4>(&records), Err(PinnedSourcesFull));
+    }
+
+    #[test]
+    fn counts_past_the_storage_are_rejected() {
+        let (mut owners, mut sources) = ([0usize; 2], [0usize; 2]);
+        assert!(PinnedSources::new(&mut owners, 3, &mut sources, 0).is_none());
+        assert!(PinnedSources::new(&mut owners, 0, &mut sources, 3).is_none());
+        assert!(PinnedSources::new(&mut owners, 2, &mut sources, 2).is_some());
+    }
+}
+
+#[cfg(test)]
+mod sysmem_memtype_tests {
+    use super::*;
+
+    /// Page attributes as the x86 calls leave them: `set_uncached` may fail after it changed
+    /// some pages, which then stay uncached until a successful `set_write_back`.
+    struct Pages {
+        uncached: [bool; 4],
+        uc_fails_after: Option<usize>,
+        wb_fails: bool,
+        uc_calls: u32,
+        wb_calls: u32,
+    }
+
+    impl Pages {
+        fn new(uc_fails_after: Option<usize>, wb_fails: bool) -> Self {
+            Self {
+                uncached: [false; 4],
+                uc_fails_after,
+                wb_fails,
+                uc_calls: 0,
+                wb_calls: 0,
+            }
+        }
+        fn any_uncached(&self) -> bool {
+            self.uncached.iter().any(|&page| page)
+        }
+    }
+
+    impl SysmemPageAttrs for Pages {
+        fn set_uncached(&mut self) -> bool {
+            self.uc_calls += 1;
+            let changed = self.uc_fails_after.unwrap_or(self.uncached.len());
+            for page in self.uncached.iter_mut().take(changed) {
+                *page = true;
+            }
+            self.uc_fails_after.is_none()
+        }
+        fn set_write_back(&mut self) -> bool {
+            self.wb_calls += 1;
+            if self.wb_fails {
+                return false;
+            }
+            self.uncached = [false; 4];
+            true
+        }
+    }
+
+    #[test]
+    fn conversion_that_succeeds_is_kept() {
+        let mut pages = Pages::new(None, false);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Uncached);
+        assert_eq!((pages.uc_calls, pages.wb_calls), (1, 0));
+        assert!(pages.uncached.iter().all(|&page| page));
+        // free: write-back first, then the pages may be released
+        assert!(sysmem_may_release(true, &mut pages));
+        assert_eq!(pages.wb_calls, 1);
+        assert!(!pages.any_uncached());
+    }
+
+    #[test]
+    fn failed_conversion_is_undone_before_the_cached_fallback() {
+        // two of four pages changed before the failure
+        let mut pages = Pages::new(Some(2), false);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Cached);
+        assert_eq!((pages.uc_calls, pages.wb_calls), (1, 1));
+        assert!(!pages.any_uncached());
+        // a cached allocation is released without another attribute change
+        assert!(sysmem_may_release(false, &mut pages));
+        assert_eq!(pages.wb_calls, 1);
+    }
+
+    #[test]
+    fn failed_conversion_that_cannot_be_undone_leaks_the_pages() {
+        let mut pages = Pages::new(Some(2), true);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Leak);
+        assert!(pages.any_uncached());
+    }
+
+    #[test]
+    fn pages_whose_write_back_fails_on_free_are_leaked() {
+        let mut pages = Pages::new(None, true);
+        assert_eq!(sysmem_make_uncached(&mut pages), SysmemUncached::Uncached);
+        assert!(!sysmem_may_release(true, &mut pages));
+        assert!(pages.any_uncached());
     }
 }
 

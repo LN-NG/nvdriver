@@ -8,7 +8,7 @@ use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
-use nv_rs_core::uvm::mmu_v2;
+use nv_rs_core::uvm::{mmu_v2, mmu_v3};
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
@@ -64,7 +64,7 @@ struct PtPage {
     phys: u64,
     cpu: *mut c_void,
     /// For a directory (levels 0-3): the index in `pages` of the table under each of its
-    /// [`mmu_v2::dir_child_slots`] slots, 0 for none (index 0 is the root, never a child).
+    /// [`SysmemPageTree::child_slots`] slots, 0 for none (index 0 is the root, never a child).
     /// Stock's `uvm_page_directory_t::entries[]` (580.178.04 uvm_mmu.h:166-169), allocated
     /// zeroed with the directory as `allocate_directory` does (uvm_mmu.c:513-535). Null for a
     /// page table (level 4): stock keeps no `entries[]` at the PTE depth either (:528-529).
@@ -79,9 +79,11 @@ fn free_children(children: *mut u32) {
     }
 }
 
-/// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE).
+/// Dynamically scaled 5-level GV100 sysmem GPU page-table tree (PDE3 -> PDE2 -> PDE1 -> PDE0 -> 4K PTE). In MMU format
+/// version 3 (`v3`) a PDE4 page is the root.
 struct SysmemPageTree {
     active: bool,
+    v3: bool,
     globals_mapped: bool,
     /// What unconfirmed channel stops made of it: from `hold_gpu_va_space` on, the file's semaphore pools stay
     /// allocated; once kept (`keep_gpu_va_space`) it has token 0, is never destroyed before module unload, and gets or
@@ -101,6 +103,7 @@ impl SysmemPageTree {
     const fn new() -> Self {
         Self {
             active: false,
+            v3: false,
             globals_mapped: false,
             hold: TreeHold::Normal,
             token: 0,
@@ -119,7 +122,7 @@ impl SysmemPageTree {
         if self.pages.len() >= u32::MAX as usize {
             return None;
         }
-        let slots = mmu_v2::dir_child_slots(level);
+        let slots = self.child_slots(level);
         let children = if slots == 0 {
             ptr::null_mut()
         } else {
@@ -154,6 +157,7 @@ impl SysmemPageTree {
             return true;
         }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
+        self.v3 = v3_tables(gpu_id);
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
@@ -167,6 +171,47 @@ impl SysmemPageTree {
                 self.dev = ptr::null_mut();
             }
             false
+        }
+    }
+
+    /// The PDE3 page for `va`: the root in version 2, and in version 3 the child of the PDE4 root that VA bit 56 picks.
+    fn pde3(&self, va: u64) -> Option<usize> {
+        if self.v3 {
+            self.find_child(0, mmu_v3::va_indices_4k(va).0)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// [`Self::pde3`], made if it is not there yet.
+    fn pde3_or_alloc(&mut self, va: u64) -> Option<usize> {
+        if self.v3 {
+            self.find_or_alloc_child(0, mmu_v3::va_indices_4k(va).0, 0)
+        } else {
+            Some(0)
+        }
+    }
+
+    /// [`mmu_v2::dir_child_slots`], with the 512 entries a version 3 PDE3 has. The PDE4 root is made as level 0 too.
+    fn child_slots(&self, level: u8) -> usize {
+        if self.v3 && level == 0 {
+            512
+        } else {
+            mmu_v2::dir_child_slots(level)
+        }
+    }
+
+    /// `(pde3, pde2, pde1, pde0, pte4k)`: PDE3 has 4 entries in version 2 and 512 in version 3.
+    fn indices(&self, va: u64) -> (u16, u16, u16, u16, u16) {
+        let (_, i3, i2, i1, i0, ip) = mmu_v3::va_indices_4k(va);
+        (if self.v3 { i3 } else { i3 & 3 }, i2, i1, i0, ip)
+    }
+
+    fn pde(&self, phys: u64) -> u64 {
+        if self.v3 {
+            mmu_v3::make_single_pde(Some((phys, false)), false)
+        } else {
+            mmu_v2::make_single_pde(phys, false)
         }
     }
 
@@ -195,10 +240,10 @@ impl SysmemPageTree {
     /// tree.
     fn children(&self, dir: usize) -> &[u32] {
         match self.pages.as_slice().get(dir) {
-            // `alloc_page` gave a directory `dir_child_slots(level)` zeroed entries, kept until
+            // `alloc_page` gave a directory `child_slots(level)` zeroed entries, kept until
             // `destroy`
             Some(page) if !page.children.is_null() => unsafe {
-                slice::from_raw_parts(page.children, mmu_v2::dir_child_slots(page.level))
+                slice::from_raw_parts(page.children, self.child_slots(page.level))
             },
             _ => &[],
         }
@@ -209,7 +254,7 @@ impl SysmemPageTree {
         match self.pages.as_slice().get(dir) {
             // as in `children`; `&mut self` keeps any other view of the array out
             Some(page) if !page.children.is_null() => unsafe {
-                slice::from_raw_parts_mut(page.children, mmu_v2::dir_child_slots(page.level))
+                slice::from_raw_parts_mut(page.children, self.child_slots(page.level))
             },
             _ => &mut [],
         }
@@ -244,14 +289,14 @@ impl SysmemPageTree {
             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
             // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
             // previously lived in this slot.
-            let pde = mmu_v2::make_dual_pde_small(child_phys, false);
+            let pde = self.pde(child_phys); // the small half is laid out as a single PDE
             let slot_off = u32::from(slot) * 16;
             unsafe {
                 nv_rs_uvm_write64(parent_cpu, slot_off, 0);
                 nv_rs_uvm_write64(parent_cpu, slot_off + 8, pde);
             }
         } else {
-            let pde = mmu_v2::make_single_pde(child_phys, false);
+            let pde = self.pde(child_phys);
             unsafe { nv_rs_uvm_write64(parent_cpu, u32::from(slot) * 8, pde) };
         }
         Some(child)
@@ -264,8 +309,11 @@ impl SysmemPageTree {
         if !self.active {
             return HugeMapResult::NoMemory;
         }
-        let (i3, i2, i1, i0, _) = mmu_v2::va_indices_4k(va);
-        let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
+        let (i3, i2, i1, i0, _) = self.indices(va);
+        let Some(p3) = self.pde3_or_alloc(va) else {
+            return HugeMapResult::NoMemory;
+        };
+        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
             return HugeMapResult::NoMemory;
         };
         let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
@@ -292,8 +340,11 @@ impl SysmemPageTree {
         if !self.active {
             return false;
         }
-        let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
-        let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
+        let (i3, i2, i1, i0, ip) = self.indices(va);
+        let Some(p3) = self.pde3_or_alloc(va) else {
+            return false;
+        };
+        let Some(p2) = self.find_or_alloc_child(p3, i3, 1) else {
             return false;
         };
         let Some(p1) = self.find_or_alloc_child(p2, i2, 2) else {
@@ -346,8 +397,8 @@ impl SysmemPageTree {
         if !self.active {
             return;
         }
-        let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
-        if let Some(p2) = self.find_child(0, i3) {
+        let (i3, i2, i1, i0, ip) = self.indices(va);
+        if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
             if let Some(p1) = self.find_child(p2, i2) {
                 if let Some(p0) = self.find_child(p1, i1) {
                     if let Some(pt) = self.find_child(p0, i0) {
@@ -368,8 +419,8 @@ impl SysmemPageTree {
         while cur < length {
             let va = base + cur;
             if (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
-                let (i3, i2, i1, i0, _) = mmu_v2::va_indices_4k(va);
-                if let Some(p2) = self.find_child(0, i3) {
+                let (i3, i2, i1, i0, _) = self.indices(va);
+                if let Some(p2) = self.pde3(va).and_then(|p3| self.find_child(p3, i3)) {
                     if let Some(p1) = self.find_child(p2, i2) {
                         if let Some(p0) = self.find_child(p1, i1) {
                             if let Some(pt) = self.find_child(p0, i0) {
@@ -395,6 +446,15 @@ impl SysmemPageTree {
             }
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn v3_tables(gpu_id: u32) -> bool {
+    crate::gsp_route::mmu_v3(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn v3_tables(_gpu_id: u32) -> bool {
+    false
 }
 
 static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();

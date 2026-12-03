@@ -2590,7 +2590,7 @@ pub(crate) fn ga10x_gpu(gpu: u32) -> bool {
 }
 
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`).
+/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on in MMU format version 3.
 pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
     if pte & 1 == 0 || !ga10x_gpu(gpu) {
         return pte;
@@ -2600,7 +2600,22 @@ pub(crate) fn ga10x_kind(gpu: u32, pte: u64) -> u64 {
         0xca => 0x0f,
         k => k,
     };
-    (pte & !(0xffu64 << 56)) | (kind << 56)
+    let pte = (pte & !(0xffu64 << 56)) | (kind << 56);
+    if mmu_v3(gpu) {
+        nv_rs_core::uvm::mmu_v3::from_v2_pte(pte)
+    } else {
+        pte
+    }
+}
+
+/// Whether `gpu` is run by GSP-RM and its page tables are MMU format version 3 (Hopper and later).
+pub(crate) fn mmu_v3(gpu: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| g.mem.v3)
+}
+
+/// Where the doorbell page is in `gpu`'s BAR1. `None`: only in BAR0 (before Hopper).
+pub(crate) fn bar1_doorbell(gpu: u32) -> Option<u64> {
+    ga10x::get(gpu).map(|g| g.mem.bar1_doorbell).filter(|d| *d != 0)
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs). `None`: not one; `Some(false)`: the invalidate timed out.
@@ -2623,7 +2638,7 @@ pub(crate) fn ga10x_flush_all() {
     });
 }
 
-/// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, 4 PDE3
+/// The UVM page directory of an externally owned VA space of a GA10x GPU: SET_PAGE_DIRECTORY (root, its
 /// entries, aperture) or UNSET_PAGE_DIRECTORY in GSP-RM, on the device above the space. `None`: not one.
 #[inline(never)]
 pub(crate) fn ga10x_page_directory(

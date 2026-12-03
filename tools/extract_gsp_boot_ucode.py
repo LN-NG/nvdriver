@@ -6,13 +6,15 @@ Produces standard nouveau / linux-firmware layout files under <output-dir>/<chip
   - booter_load-580.bin   (nvfw_bin_hdr + nvfw_hs_header_v2 + sigs/meta/load_hdr + image)
   - booter_unload-580.bin (nvfw_bin_hdr + nvfw_hs_header_v2 + sigs/meta/load_hdr + image)
   - scrubber-580.bin      (AD10x only: ksec2BinArchiveSecurescrubUcode_AD10X)
+  - fmc-580.bin           (GB20x only: ELF32 with hash/signature/publickey/image sections, the
+                           GSP-FMC that FSP authenticates and starts; GB20x has no booters)
 
 Note: The input must be the open-kernel-modules object
 (`kernel-open/nvidia/nv-kernel.o_binary` from the 580.x `.run` installer or
 `open-gpu-kernel-modules` build). The proprietary `kernel/nvidia/nv-kernel.o_binary`
 strips the `kgspBinArchive*` bindata symbols and cannot be used here.
-Currently supports Ampere (`ga102`) and Ada (`ad102`); Hopper and Blackwell
-bootloaders are out of scope for this extractor.
+Currently supports Ampere (`ga102`), Ada (`ad102`) and the GeForce/RTX PRO Blackwell
+chips GB202..GB207 (`gb202`); Hopper and GB10x are out of scope for this extractor.
 
 Usage:
   python3 tools/extract_gsp_boot_ucode.py \\
@@ -278,6 +280,38 @@ def extract_hs_archive(
     return pack_hs_booter(sig_prod, patch_loc, patch_sig, patch_meta, num_sigs, header_prod, image_prod)
 
 
+# FMC section name -> (bindata label, exact size in bytes; None = any)
+FMC_SECTIONS = {
+    "hash": ("UCODE_HASH", 48),
+    "signature": ("UCODE_SIG", 96),
+    "publickey": ("UCODE_PKEY", 97),
+    "image": ("UCODE_IMAGE", None),
+}
+
+
+def pack_fmc(sections: dict[str, bytes]) -> bytes:
+    """Pack the FMC parts as the ELF32 container linux-firmware uses for `fmc-*.bin`."""
+    names = b"\0" + b"".join(n.encode() + b"\0" for n in [".shstrtab", *sections])
+    shnum = len(sections) + 2  # NULL and .shstrtab
+    body = bytearray(52 + 40 * shnum)
+
+    def add(blob: bytes) -> int:
+        body.extend(bytes(-len(body) % 4))
+        off = len(body)
+        body.extend(blob)
+        return off
+
+    shdrs = [bytes(40), struct.pack("<10I", 1, 3, 0x20, 0, add(names), len(names), 0, 0, 1, 0)]
+    for name, blob in sections.items():
+        name_off = names.index(b"\0" + name.encode() + b"\0") + 1
+        shdrs.append(struct.pack("<10I", name_off, 1, 0, 0, add(blob), len(blob), 0, zlib.crc32(blob), 4, 0))
+    body[:52] = struct.pack(
+        "<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 0, 0, 1, 0, 0, 52, 0, 52, 0, 0, 40, shnum, 1
+    )
+    body[52 : 52 + 40 * shnum] = b"".join(shdrs)
+    return bytes(body)
+
+
 CHIPS = {
     "ga102": {
         "bootloader": "kgspBinArchiveGspRmBoot_GA102",
@@ -289,6 +323,11 @@ CHIPS = {
         "booter_load": "kgspBinArchiveBooterLoadUcode_AD102",
         "booter_unload": "kgspBinArchiveBooterUnloadUcode_AD102",
         "scrubber": "ksec2BinArchiveSecurescrubUcode_AD10X",
+    },
+    "gb202": {
+        "bootloader": "kgspBinArchiveGspRmBoot_GB202",
+        "bootloader_image_stored": True,  # not deflated, unlike the older chips'
+        "fmc": "kgspBinArchiveGspRmFmcGfwProdSigned_GB202",
     },
 }
 
@@ -325,21 +364,24 @@ def extract_chip_from_parsed(
         data, rodata_off, rodata_size, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_DESC_PROD_data", True
     )
     img = read_bindata(
-        data, rodata_off, rodata_size, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_IMAGE_PROD_data", True
+        data, rodata_off, rodata_size, syms, f"{bl_prefix}_BINDATA_LABEL_UCODE_IMAGE_PROD_data",
+        not spec.get("bootloader_image_stored", False),
     )
     outputs = {
         f"bootloader-{suffix}.bin": pack_riscv_bootloader(desc, img),
-        f"booter_load-{suffix}.bin": extract_hs_archive(
-            data, rodata_off, rodata_size, syms, spec["booter_load"]
-        ),
-        f"booter_unload-{suffix}.bin": extract_hs_archive(
-            data, rodata_off, rodata_size, syms, spec["booter_unload"]
-        ),
     }
-    if "scrubber" in spec:
-        outputs[f"scrubber-{suffix}.bin"] = extract_hs_archive(
-            data, rodata_off, rodata_size, syms, spec["scrubber"]
-        )
+    for part in ("booter_load", "booter_unload", "scrubber"):
+        if part in spec:
+            outputs[f"{part}-{suffix}.bin"] = extract_hs_archive(
+                data, rodata_off, rodata_size, syms, spec[part]
+            )
+    if "fmc" in spec:
+        sections = {}
+        for name, (label, size) in FMC_SECTIONS.items():
+            sym = f"{spec['fmc']}_BINDATA_LABEL_{label}_data"
+            # all four are stored uncompressed (the image is what `hash` and `signature` cover)
+            sections[name] = read_bindata(data, rodata_off, rodata_size, syms, sym, False, expected_len=size)
+        outputs[f"fmc-{suffix}.bin"] = pack_fmc(sections)
 
     gsp_dir = out_dir / chip / "gsp"
     gsp_dir.mkdir(parents=True, exist_ok=True)

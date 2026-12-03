@@ -54,13 +54,18 @@ impl GemObjectType {
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY` parameters matching stock
-/// `nv_drm_gem_alloc_nvkms_memory_ioctl` (`nvidia-drm-gem-nvkms-memory.c:615`).
-pub const fn validate_gem_alloc_nvkms(
+/// `nv_drm_gem_alloc_nvkms_memory_ioctl` (`nvidia-drm-gem-nvkms-memory.c:615`),
+/// using the caller's host kernel `page_size` (4 KiB on x86_64, 4/16/64 KiB on ARM64).
+pub const fn validate_gem_alloc_nvkms_with_page_size(
     modeset_enabled: bool,
     pad0: u16,
     pad1: u32,
     memory_size: u64,
+    page_size: u64,
 ) -> Result<u64, i32> {
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return Err(EINVAL);
+    }
     if !modeset_enabled {
         return Err(EOPNOTSUPP);
     }
@@ -70,11 +75,28 @@ pub const fn validate_gem_alloc_nvkms(
     if memory_size == 0 || memory_size > MAX_GEM_ALLOC_BYTES {
         return Err(EINVAL);
     }
-    // Round up to PAGE_SIZE without overflow.
-    match memory_size.checked_add(PAGE_SIZE - 1) {
-        Some(v) => Ok(v & !(PAGE_SIZE - 1)),
+    // Round up to host page_size without overflow and keep within MAX_GEM_ALLOC_BYTES.
+    match memory_size.checked_add(page_size - 1) {
+        Some(v) => {
+            let aligned = v & !(page_size - 1);
+            if aligned == 0 || aligned > MAX_GEM_ALLOC_BYTES {
+                Err(EINVAL)
+            } else {
+                Ok(aligned)
+            }
+        }
         None => Err(EINVAL),
     }
+}
+
+/// Convenience 4 KiB-page wrapper around [`validate_gem_alloc_nvkms_with_page_size`].
+pub const fn validate_gem_alloc_nvkms(
+    modeset_enabled: bool,
+    pad0: u16,
+    pad1: u32,
+    memory_size: u64,
+) -> Result<u64, i32> {
+    validate_gem_alloc_nvkms_with_page_size(modeset_enabled, pad0, pad1, memory_size, PAGE_SIZE)
 }
 
 /// Validates `DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY` parameters matching stock
@@ -323,6 +345,23 @@ mod tests {
         assert_eq!(validate_gem_alloc_nvkms(true, 0, 0, 8192), Ok(8192));
         assert_eq!(
             validate_gem_alloc_nvkms(true, 0, 0, MAX_GEM_ALLOC_BYTES + 1),
+            Err(EINVAL)
+        );
+        // ARM64 64 KiB page size support
+        assert_eq!(
+            validate_gem_alloc_nvkms_with_page_size(true, 0, 0, 1, 65536),
+            Ok(65536)
+        );
+        assert_eq!(
+            validate_gem_alloc_nvkms_with_page_size(true, 0, 0, 65536, 65536),
+            Ok(65536)
+        );
+        assert_eq!(
+            validate_gem_alloc_nvkms_with_page_size(true, 0, 0, 4096, 0),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_gem_alloc_nvkms_with_page_size(true, 0, 0, 4096, 3),
             Err(EINVAL)
         );
     }

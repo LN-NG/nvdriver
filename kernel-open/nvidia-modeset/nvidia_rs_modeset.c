@@ -22,6 +22,10 @@ extern int nv_rs_nvkms_validate_alloc_device(u64 address, u32 size, u32 rm_devic
 extern int nv_rs_nvkms_validate_event_interest(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_validate_alloc_swap_group(u64 address, u32 size, const u32 *head_masks);
 extern int nv_rs_nvkms_validate_free_device(u64 address, u32 size, u32 device_handle);
+extern int nv_rs_nvkms_validate_query_disp(u64 address, u32 size, u8 device_exists,
+                                           u32 disp_handle, u32 num_disps);
+extern int nv_rs_nvkms_validate_query_framelock(u64 address, u32 size, u32 framelock_handle,
+                                                u32 num_framelocks);
 extern int nv_rs_nvkms_validate_get_next_event(u64 address, u32 size);
 extern int nv_rs_nvkms_validate_free_swap_group(u64 address, u32 size, u32 device_handle,
                                                 u32 swap_group_handle);
@@ -55,6 +59,7 @@ struct nv_rs_kms_ioctl_params {
 #define NV_RS_KMS_CMD_CHECK_LUT_NOTIFIER           13u
 #define NV_RS_KMS_CMD_REGISTER_SURFACE             17u
 #define NV_RS_KMS_CMD_UNREGISTER_SURFACE           18u
+#define NV_RS_KMS_CMD_QUERY_FRAMELOCK              28u
 #define NV_RS_KMS_CMD_GET_NEXT_EVENT               32u
 #define NV_RS_KMS_CMD_DECLARE_EVENT_INTEREST       33u
 #define NV_RS_KMS_CMD_CLEAR_UNICAST_EVENT          34u
@@ -371,6 +376,35 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
     return -EOPNOTSUPP;
 }
 
+static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
+                                     const struct nv_rs_kms_ioctl_params *p)
+{
+    u32 req[2] = { 0, 0 }; /* deviceHandle, dispHandle */
+    bool exists;
+
+    if (!p->address || p->size != 172u)
+        return -EINVAL;
+    if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
+        return -EFAULT;
+    mutex_lock(&f->lock);
+    exists = nv_rs_modeset_find_device_locked(f, req[0]) != NULL;
+    mutex_unlock(&f->lock);
+    /* Headless device (numDisps == 0): validate & reject unknown dispHandle cleanly. */
+    return nv_rs_nvkms_validate_query_disp(p->address, p->size, exists ? 1 : 0, req[1], 0);
+}
+
+static long nv_rs_modeset_query_framelock(const struct nv_rs_kms_ioctl_params *p)
+{
+    u32 fl_handle = 0;
+
+    if (!p->address || p->size != 20u)
+        return -EINVAL;
+    if (copy_from_user(&fl_handle, (const void __user *)(uintptr_t)p->address, sizeof(fl_handle)))
+        return -EFAULT;
+    /* No Quadro Sync / framelock boards attached (numFrameLocks == 0). */
+    return nv_rs_nvkms_validate_query_framelock(p->address, p->size, fl_handle, 0);
+}
+
 static long nv_rs_modeset_get_next_event(const struct nv_rs_kms_ioctl_params *p)
 {
     u8 zeros[NV_RS_KMS_GET_NEXT_EVENT_REPLY_SIZE];
@@ -660,6 +694,10 @@ static long nv_rs_modeset_ioctl(struct file *file, unsigned int cmd, unsigned lo
         return nv_rs_modeset_alloc_device(f, &p);
     case NV_RS_KMS_CMD_FREE_DEVICE:
         return nv_rs_modeset_free_device(f, &p);
+    case NV_RS_KMS_CMD_QUERY_DISP:
+        return nv_rs_modeset_query_disp(f, &p);
+    case NV_RS_KMS_CMD_QUERY_FRAMELOCK:
+        return nv_rs_modeset_query_framelock(&p);
     case NV_RS_KMS_CMD_REGISTER_SURFACE:
         return nv_rs_modeset_register_surface(f, &p);
     case NV_RS_KMS_CMD_GET_NEXT_EVENT:

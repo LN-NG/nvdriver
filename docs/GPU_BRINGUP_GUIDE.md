@@ -61,7 +61,7 @@ python3 tests/vm/test_result_gate.py
 ```
 
 > [!IMPORTANT]
-> Before any hardware run (Step 2 or Step 3), run the full 31/31 validation gate on a quiet tree (`sh tools/validate_all.sh`, which runs all offline checks, component suites, software QEMU EDU guests, and the empty-`pci_target` live control check via `sudo -n python3 tools/run_live_control.py`). Use the strictly offline commands above only while iterating locally before you are ready to run the full gate.
+> Before any hardware run (Step 2 or Step 3), run the full 36/36 validation gate on a quiet tree (`sh tools/validate_all.sh`, which runs all offline checks, component suites, software QEMU EDU guests, and the empty-`pci_target` live control check via `sudo -n python3 tools/run_live_control.py`). Use the strictly offline commands above only while iterating locally before you are ready to run the full gate.
 
 Key kernel-module hygiene invariants enforced automatically by `tools/check_kernel_module.py`:
 - **0** unsupported GOT relocations (`R_X86_64_GOTPCREL`)

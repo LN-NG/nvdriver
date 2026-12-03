@@ -1117,15 +1117,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Backing::Register {
                 offset: base,
                 write_only,
+                bar1,
                 ..
             } => {
-                let address = match os.map_register(
-                    object.gpu,
-                    base + offset,
-                    length,
-                    write_only,
-                    descriptor,
-                ) {
+                let in_bar1 = if bar1 {
+                    os.map_doorbell(object.gpu, offset, length, descriptor)
+                } else {
+                    Err(status::NOT_SUPPORTED)
+                };
+                let address = match in_bar1.or_else(|_| {
+                    os.map_register(object.gpu, base + offset, length, write_only, descriptor)
+                }) {
                     Ok(address) => address,
                     Err(status) => return status,
                 };
