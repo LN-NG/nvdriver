@@ -114,10 +114,14 @@ impl Pool {
         if pci.is_null() {
             return Err(-22);
         }
+        // Idempotence is per device identity, not per BDF: a slot retained
+        // across a failed retirement keeps its own PCI token, so a new device on
+        // the same BDF (new token, same `gpu_id`) must not be refused by it.
+        // The retained slot stays intact until its own owner retires it.
         if self
             .slots
             .iter()
-            .any(|s| s.memory_ready && s.gpu_id == gpu_id)
+            .any(|s| s.memory_ready && s.gpu_id == gpu_id && s.pci == pci)
         {
             return Err(-16);
         }

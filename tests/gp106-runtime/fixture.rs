@@ -671,6 +671,15 @@ fn gp106_production_pool_preserves_owner_and_does_not_start_graphics() {
         let mut temp = cpu_image();
         let expected = std::fs::read("target/gp106-acr/image-1.bin").unwrap();
         let loader = std::fs::read("target/gp106-acr/loader-code.bin").unwrap();
+        assert_eq!(
+            expected.len(),
+            temp.image_bytes as usize,
+            "image-1.bin must be exactly the decoded image the owner copies"
+        );
+        assert!(
+            loader.len() >= temp.loader_bytes as usize,
+            "loader-code.bin must hold every byte the owner copies"
+        );
         unsafe {
             core::ptr::copy_nonoverlapping(
                 expected.as_ptr(),
@@ -1059,6 +1068,63 @@ fn gp106_locked_owner_enforces_node_lock_order_and_removal_safety() {
     assert!(STORAGE.lock().unwrap().is_empty());
 }
 
+/// A slot whose retirement failed keeps its PCI token; a replacement device on
+/// the same BDF (same `gpu_id`, new token) must still be admitted, while the
+/// retained slot keeps blocking only its own device.
+#[test]
+fn gp106_owner_retained_slot_does_not_block_a_new_token_for_the_same_bdf() {
+    let retained = 1usize as *mut c_void;
+    chain(true);
+    assert_eq!(
+        unsafe { gp106_owner::bar2_state(retained) },
+        Some(nv_rs_core::mmu::gp106_bar2_tables::State::Bound)
+    );
+    // The bound BAR2 space cannot be retired here, so removal retains the slot.
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        gp106_owner::deactivate_gpu_locked(0);
+        nv_rs_rmapi_node_unlock();
+    }
+    assert!(unsafe { gp106_owner::memory_ready(retained) });
+    // The same device is still refused: the retained slot is its own owner.
+    assert_eq!(
+        unsafe { gp106_owner::prepare_memory(retained, facts()) },
+        Err(-16)
+    );
+    // The replacement device reports the same BDF through a new PCI token.
+    let replacement = 2usize as *mut c_void;
+    PRIMARY_PCI.store(replacement as usize, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        unsafe { gp106_owner::prepare_memory(replacement, facts()) },
+        Ok(())
+    );
+    assert!(unsafe { gp106_owner::memory_ready(replacement) });
+    assert!(
+        unsafe { gp106_owner::memory_ready(retained) },
+        "the retained slot is retained, not reused"
+    );
+    assert_eq!(
+        unsafe { gp106_owner::prepare_memory(retained, facts()) },
+        Err(-16)
+    );
+    assert_eq!(
+        unsafe { gp106_owner::prepare_memory(replacement, facts()) },
+        Err(-16)
+    );
+    // Retiring the replacement frees its own slot and leaves nothing behind
+    // once the retained aperture is gone too.
+    PRIMARY_PCI.store(1, std::sync::atomic::Ordering::Relaxed);
+    retire(retained);
+    assert!(!unsafe { gp106_owner::memory_ready(retained) });
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        gp106_owner::deactivate_gpu_locked(0);
+        nv_rs_rmapi_node_unlock();
+    }
+    assert!(!unsafe { gp106_owner::memory_ready(replacement) });
+    assert!(STORAGE.lock().unwrap().is_empty());
+}
+
 /// The measured GP106 6 GiB address inputs, at a layout small enough to keep
 /// the emulated PRAMIN traffic tiny.
 fn bar2_inputs() -> nv_rs_core::mmu::gp106_bar2_tables::Inputs {
@@ -1381,6 +1447,10 @@ pub struct RunBus {
     pub regs: std::collections::BTreeMap<u32, u32>,
     pub writes: Vec<(u32, u32)>,
     pub reads: Vec<u32>,
+    /// Every register access, including the offsets `reads`/`writes` do not
+    /// journal. A no-MMIO claim has to cover the whole bus, not the journal.
+    pub total_reads: u32,
+    pub total_writes: u32,
     pub flush_busy: u32,
     pub flush_lodged: bool,
     pub fail_stop: bool,
@@ -1417,6 +1487,8 @@ impl RunBus {
             regs,
             writes: Vec::new(),
             reads: Vec::new(),
+            total_reads: 0,
+            total_writes: 0,
             flush_busy: 0,
             flush_lodged: false,
             fail_stop: false,
@@ -1439,6 +1511,7 @@ impl RunBus {
 }
 impl RegisterIo for RunBus {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.total_reads += 1;
         if matches!(offset, 0x87040 | 0x87044 | 0x100cd4 | 0x70000) {
             self.reads.push(offset);
         }
@@ -1471,6 +1544,7 @@ impl RegisterIo for RunBus {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.total_writes += 1;
         self.writes.push((offset, value));
         if self.fail_write_at == Some((offset, value)) {
             return Err(NvStatus(0x43));
@@ -1700,9 +1774,13 @@ fn gp106_sec2_run_retires_through_bar2_and_certifies_the_acceptance() {
 fn gp106_sec2_run_refuses_an_unbound_space_without_any_mmio() {
     let pci = 1usize as *mut c_void;
     chain(false);
-    let before = model(|bus| bus.writes.len());
+    let before = model(|bus| (bus.total_writes, bus.total_reads));
     assert_eq!(run(pci), Err(-16));
-    assert_eq!(model(|bus| bus.writes.len()), before, "no register access");
+    assert_eq!(
+        model(|bus| (bus.total_writes, bus.total_reads)),
+        before,
+        "no register read and no register write"
+    );
     assert!(BAR2.lock().unwrap().events.is_empty());
     assert!(!unsafe { gp106_owner::acr_certified(pci) });
     retire(pci);
@@ -1886,11 +1964,11 @@ fn gp106_sec2_mailbox_and_wpr_failures_are_not_certified() {
     .unwrap();
     assert_eq!(remaining_pages, 0, "run::run already freed SEC2 pages");
     MODEL.with(|cell| cell.borrow_mut().as_mut().unwrap().fail_read_at = None);
-    let writes_before = model(|bus| bus.writes.len());
+    let access_before = model(|bus| (bus.total_writes, bus.total_reads));
     assert_eq!(run(pci), Err(-16));
     assert_eq!(
-        model(|bus| bus.writes.len()),
-        writes_before,
+        model(|bus| (bus.total_writes, bus.total_reads)),
+        access_before,
         "resubmission refused with zero MMIO"
     );
     retire(pci);
@@ -1983,6 +2061,87 @@ fn gp106_sec2_restore_failure_keeps_the_owner_until_irq_retry() {
         retire(pci);
         assert!(!unsafe { gp106_owner::memory_ready(pci) });
     }
+}
+
+/// The interface scrub follows from the cleared PMC enable bit: a timeout must
+/// not be read as "SEC2 stopped" by the next cleanup retry.
+#[test]
+fn gp106_sec2_scrub_timeout_keeps_the_stop_pending_until_the_scrub_completes() {
+    let pci = 1usize as *mut c_void;
+    chain(true);
+    // The halt never completes, so the cleanup has to disable a running SEC2.
+    with_run_bus(|bus| bus.halt_ok = false);
+    assert_eq!(run(pci), Err(-110));
+    // The interface scrub stays busy for the whole wait.
+    with_run_bus(|bus| {
+        bus.regs.insert(0x87_10c, 6);
+    });
+    let pulses = |bus: &RunBus| {
+        bus.writes
+            .iter()
+            .filter(|&&(offset, _)| offset == 0x87_3c0)
+            .count()
+    };
+    // The run's own reset phases already pulsed the interface.
+    let pulses_before = model(pulses);
+    assert_eq!(stop(pci), Err(-110));
+    assert_eq!(
+        model(pulses),
+        pulses_before + 2,
+        "the disable phase pulses the interface once"
+    );
+    unsafe {
+        gp106_owner::with_acr(pci, |owner| {
+            let run = owner.run_state().unwrap();
+            assert!(
+                run.state.resources.running,
+                "a scrubbed-but-busy interface is not a stopped engine"
+            );
+            assert!(owner.sec2_needs_stop());
+            assert!(!owner.can_deactivate());
+        })
+    }
+    .unwrap();
+    // A retry must wait for the same scrub instead of finding the cleared PMC
+    // enable bit and reporting the stop as complete.
+    let writes_before = model(|bus| bus.writes.len());
+    assert_eq!(stop(pci), Err(-110));
+    assert_eq!(
+        model(pulses),
+        pulses_before + 2,
+        "the retry never pulses the interface again"
+    );
+    assert_eq!(
+        model(|bus| bus.writes[writes_before..]
+            .iter()
+            .filter(|&&(offset, _)| offset == 0x87_3c0 || offset == 0x87_040)
+            .count()),
+        0,
+        "the retry only polls the scrub status"
+    );
+    assert!(
+        !model(|bus| bus.writes[writes_before..]
+            .iter()
+            .any(|&(offset, value)| offset == 0x87004 && value == SAVED_IRQ)),
+        "the IRQ is not restored before the scrub completes"
+    );
+    // The scrub completes: the same retry now owns the stop.
+    with_run_bus(|bus| {
+        bus.regs.insert(0x87_10c, 0);
+    });
+    assert_eq!(stop(pci), Ok(()));
+    unsafe {
+        gp106_owner::with_acr(pci, |owner| {
+            let run = owner.run_state().unwrap();
+            assert!(!run.state.resources.running);
+            assert!(run.state.irq_restored);
+            assert!(!owner.sec2_needs_stop());
+        })
+    }
+    .unwrap();
+    retire(pci);
+    assert!(!unsafe { gp106_owner::memory_ready(pci) });
+    assert!(STORAGE.lock().unwrap().is_empty());
 }
 
 #[test]

@@ -1742,17 +1742,33 @@ fn boot_gp106_memory(lease: &GpuLease, runtime: bool) -> Result<(), i32> {
         registers: &mut guard,
         error: None,
     };
+    // A previous discovery that aborted before its selector restore left the
+    // WPR/VPR window switched; finish that restore before this sequence
+    // switches a selector again.
+    restore_pending_vram_selectors(pci, &mut io)?;
     let facts = match probe.discover(&mut io) {
         Ok(facts) => facts,
         Err(error) => {
             let original = io.error;
             let _ = probe.recover(&mut io);
+            // Keep whatever restore this frame could not finish, so the next
+            // discovery on this GPU completes it instead of losing it.
+            let (wpr, vpr) = probe.pending_selectors();
+            if wpr.is_some() || vpr.is_some() {
+                retain_pending_vram_selectors(pci, (wpr, vpr));
+            } else {
+                clear_pending_vram_selectors(pci);
+            }
             return Err(original.or(io.error).unwrap_or(match error {
                 vram::Error::VprScrubRequired => -95,
                 _ => -5,
             }));
         }
     };
+    // The opt-in ceiling clamps the discovered size downward for both the note
+    // and the owner's heap. `0` keeps the full detected VRAM, and the hardware
+    // WPR ranges stay exactly as discovered.
+    let facts = facts.with_vram_limit_mb(effective_vram_limit_mb(pci));
     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FB_MIB, (facts.bytes() >> 20) as u32) };
     drop(guard);
     #[cfg(not(nv_rs_edu_guest))]
@@ -2771,6 +2787,103 @@ const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
 
 static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
 
+/// The WPR/VPR selector values a GP106 discovery still owes the hardware after
+/// its own restore failed. Held per BDF, outside any caller frame, so the next
+/// discovery on the same GPU finishes the restore before switching a selector.
+struct RetainedVramSelectors {
+    bdf_key: core::sync::atomic::AtomicU64,
+    wpr: core::sync::atomic::AtomicU32,
+    vpr: core::sync::atomic::AtomicU32,
+}
+
+/// No restore owed for that selector.
+const NO_VRAM_SELECTOR: u32 = u32::MAX;
+
+#[allow(clippy::declare_interior_mutable_const)]
+const EMPTY_RETAINED_VRAM_SELECTORS: RetainedVramSelectors = RetainedVramSelectors {
+    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    wpr: core::sync::atomic::AtomicU32::new(NO_VRAM_SELECTOR),
+    vpr: core::sync::atomic::AtomicU32::new(NO_VRAM_SELECTOR),
+};
+
+static RETAINED_VRAM_SELECTORS: [RetainedVramSelectors; 8] = [EMPTY_RETAINED_VRAM_SELECTORS; 8];
+
+fn retain_pending_vram_selectors(
+    pci: *mut core::ffi::c_void,
+    pending: (Option<u32>, Option<u32>),
+) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    let wpr = pending.0.unwrap_or(NO_VRAM_SELECTOR);
+    let vpr = pending.1.unwrap_or(NO_VRAM_SELECTOR);
+    for slot in RETAINED_VRAM_SELECTORS.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            slot.wpr.store(wpr, Ordering::Release);
+            slot.vpr.store(vpr, Ordering::Release);
+            return;
+        }
+    }
+    for slot in RETAINED_VRAM_SELECTORS.iter() {
+        if slot
+            .bdf_key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.wpr.store(wpr, Ordering::Release);
+            slot.vpr.store(vpr, Ordering::Release);
+            return;
+        }
+    }
+}
+
+fn load_pending_vram_selectors(pci: *mut core::ffi::c_void) -> Option<(u32, u32)> {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    RETAINED_VRAM_SELECTORS.iter().find_map(|slot| {
+        (slot.bdf_key.load(Ordering::Acquire) == key).then(|| {
+            (
+                slot.wpr.load(Ordering::Acquire),
+                slot.vpr.load(Ordering::Acquire),
+            )
+        })
+    })
+}
+
+fn clear_pending_vram_selectors(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_VRAM_SELECTORS.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            slot.wpr.store(NO_VRAM_SELECTOR, Ordering::Release);
+            slot.vpr.store(NO_VRAM_SELECTOR, Ordering::Release);
+            slot.bdf_key.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Writes back the selectors a previous discovery on this GPU could not
+/// restore, in the order `vram::Probe::recover` uses. A write that fails keeps
+/// the retained values and reports its own errno.
+#[inline(never)]
+fn restore_pending_vram_selectors(
+    pci: *mut core::ffi::c_void,
+    io: &mut Gp106MemoryIo<'_>,
+) -> Result<(), i32> {
+    use nv_rs_core::mmu::pramin::Registers as _;
+    let Some((wpr, vpr)) = load_pending_vram_selectors(pci) else {
+        return Ok(());
+    };
+    if wpr != NO_VRAM_SELECTOR && io.write32(0x100cd4, wpr).is_err() {
+        return Err(io.error.unwrap_or(-5));
+    }
+    if vpr != NO_VRAM_SELECTOR && io.write32(0x100cd0, vpr).is_err() {
+        return Err(io.error.unwrap_or(-5));
+    }
+    clear_pending_vram_selectors(pci);
+    Ok(())
+}
+
 fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
     let mut dom = 0u16;
     let mut bus = 0u8;
@@ -2940,14 +3053,32 @@ fn boot_gp106_runtime(lease: &GpuLease, level: u32) -> Result<(), i32> {
         drop(guard);
         crate::gp106_bringup::prepare(lease)?;
         if level >= 3 {
-            crate::gp106_bringup::boot_with_wait(
+            let boot = crate::gp106_bringup::boot_with_wait(
                 lease,
                 wait,
                 registry,
                 &mut current,
                 &mut services,
-            )?;
-        } else if level == 2 {
+            );
+            // `nv_rs_runtime_park_wait` drops the RM API lock while parked and
+            // takes it again at stop, so `_api` must own it across the park, as
+            // the GV100 and legacy pre-GSP paths do. Without the park the worker
+            // kthread reports -EIO for a successful open.
+            unsafe extern "C" {
+                fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+                fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+                fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+            }
+            let pci = lease.pci_token();
+            return crate::gp106_bringup::park_after_boot(
+                boot,
+                || unsafe { nv_rs_runtime_park_wait(pci) },
+                |rc| unsafe { nv_rs_runtime_gr_reset_complete(pci, rc) },
+                |rc| unsafe { nv_rs_runtime_hshub_complete(pci, rc) },
+                || {},
+            );
+        }
+        if level == 2 {
             crate::gp106_bringup::upload(lease)?;
         }
         Ok(())

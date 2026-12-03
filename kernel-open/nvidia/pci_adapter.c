@@ -19,7 +19,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 #include <linux/vgaarb.h>
-#if !defined(NV_RS_PCI_TEST_EDU) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+#if !defined(NV_RS_PCI_TEST_EDU) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
 #include <linux/aperture.h>
 #define NV_RS_HAS_APERTURE_HANDOFF 1
 #endif

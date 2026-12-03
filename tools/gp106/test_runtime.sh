@@ -12,7 +12,11 @@ if [ ! -s target/firmware/nvidia-rs/580.178.04/gp106-acr.fw ] ||
    [ ! -s target/gp106-acr/loader-code.bin ]; then
     "${REA_PYTHON:-python3}" tools/gp106/acr_firmware.py
 fi
-task_object=${NV_RS_ORIGINAL:-target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary}
+# Resolve the reference 580 object exactly as the offline oracles do, so an
+# object supplied through NV_RS_580_BINARY (or the system /usr/src copy) is
+# compared too, not only target/reference-580.178.04. The comparison stays
+# optional: without an object the cached fixture above is all there is.
+task_object=$(python3 -c 'import sys; sys.path.insert(0, "tools"); from _binary_path import resolve_580_binary; print(resolve_580_binary())')
 if [ -f "$task_object" ]; then
     # Compare the standard packaging path with the original getter output.
     python3 tools/extract_gv100_firmware.py --rm-object "$task_object" --family gp106-acr --check

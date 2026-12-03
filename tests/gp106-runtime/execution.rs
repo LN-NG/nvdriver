@@ -173,6 +173,63 @@ fn first_open_uploads_flushes_binds_executes_verifies_and_retires_once() {
     gpu.finish();
 }
 
+/// The runtime worker kthread turns a successful open that never parked into
+/// -EIO, so the GP106 acceptance path has to park, both on the first open and
+/// on a re-entry that only reruns the already certified owner.
+#[test]
+fn first_open_parks_the_runtime_worker_after_acceptance_and_on_reentry() {
+    let gpu = Runtime::new();
+    let events = std::cell::RefCell::new(vec![2, 1, 3, 2, 0]);
+    let ticks = std::cell::Cell::new(0);
+    let gr = std::cell::RefCell::new(Vec::new());
+    let hshub = std::cell::RefCell::new(Vec::new());
+    let park = |boot: Result<(), i32>| {
+        gp106_bringup::park_after_boot(
+            boot,
+            || events.borrow_mut().remove(0),
+            |rc| gr.borrow_mut().push(rc),
+            |rc| hshub.borrow_mut().push(rc),
+            || ticks.set(ticks.get() + 1),
+        )
+    };
+    assert_eq!(park(gpu.boot()), Ok(()));
+    assert!(gpu.certified());
+    assert_eq!(ticks.get(), 2, "the silent seconds are served as ticks");
+    assert_eq!(gr.borrow().as_slice(), &[-95], "no GP106 GR reset owner");
+    assert_eq!(
+        hshub.borrow().as_slice(),
+        &[-95],
+        "no GP106 display-hub owner"
+    );
+    assert!(
+        events.borrow().is_empty(),
+        "the park ends on the stop request"
+    );
+    // Re-entry hits the certified owner: the run does no MMIO and still parks.
+    let untouched = model(|bus| (bus.total_writes, bus.total_reads));
+    events.borrow_mut().extend([1, 0]);
+    assert_eq!(park(gpu.boot()), Ok(()));
+    assert_eq!(model(|bus| (bus.total_writes, bus.total_reads)), untouched);
+    assert_eq!(gr.borrow().as_slice(), &[-95, -95]);
+    // A failed boot keeps its errno and never parks.
+    let polled = std::cell::Cell::new(false);
+    assert_eq!(
+        gp106_bringup::park_after_boot(
+            Err(-110),
+            || {
+                polled.set(true);
+                0
+            },
+            |_| polled.set(true),
+            |_| polled.set(true),
+            || polled.set(true),
+        ),
+        Err(-110)
+    );
+    assert!(!polled.get(), "a failed first open is reported, not parked");
+    gpu.finish();
+}
+
 #[test]
 fn first_open_retries_pre_submission_after_flush_and_bar2_errors() {
     for scenario in 0..4 {

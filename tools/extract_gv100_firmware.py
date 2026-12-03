@@ -200,8 +200,46 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def package_path(arguments, family_name):
+    """Path of one legacy family pack, next to the `--out` container."""
+    return arguments.out.parent / f"{family_name}.fw"
+
+
+def selected_families(arguments):
+    if arguments.family == "all":
+        return tuple(LEGACY_FAMILY_BUNDLES)
+    if arguments.family in LEGACY_FAMILY_BUNDLES:
+        return (arguments.family,)
+    return ()
+
+
+def reject_conflicting_targets(arguments):
+    """Refuse a run whose package paths alias each other before anything is written.
+
+    `--family all --out .../gp106-acr.fw` would otherwise write the GV100
+    container first and overwrite it with the GP106 pack, leaving a container
+    that matches neither `--check` result.
+    """
+    targets = []
+    if arguments.family in ("gv100", "all"):
+        targets.append(("the GV100 container (--out)", arguments.out))
+        targets.append(("the GV100 manifest (--manifest)", arguments.manifest))
+    for family_name in selected_families(arguments):
+        targets.append((f"{family_name}.fw", package_path(arguments, family_name)))
+    seen = {}
+    for label, path in targets:
+        key = path.resolve()
+        if key in seen:
+            raise SystemExit(
+                f"{label} and {seen[key]} would be written to the same path {path}; "
+                "choose an --out directory or file no pack uses"
+            )
+        seen[key] = label
+
+
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    reject_conflicting_targets(arguments)
     if not arguments.rm_object.is_file():
         raise SystemExit(
             f"kernel object not found: {arguments.rm_object}\n"
@@ -339,7 +377,7 @@ def main(argv=None) -> int:
         if family_name == "gp106-acr":
             fam_records.append(descriptor(0x114b120))
         blob = pack_container(fam_records)
-        out_path = arguments.out.parent / f"{family_name}.fw"
+        out_path = package_path(arguments, family_name)
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")

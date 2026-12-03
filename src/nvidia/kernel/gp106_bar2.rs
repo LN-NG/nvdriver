@@ -28,6 +28,7 @@ use nv_rs_core::{
     },
 };
 
+#[cfg(not(nv_rs_edu_guest))]
 use crate::gpu::GpuLease;
 
 /// BAR2 aperture access for other owners of the same bound space.
@@ -279,6 +280,11 @@ const fn errno(status: NvStatus) -> i32 {
 /// Prepare the reservation for this GPU from the caller's address inputs.
 /// Allocations come from the owner's single bootstrap heap; a partial failure
 /// releases what this call took.
+///
+/// The GP106 slot pool is a production owner, so these three entries follow the
+/// same `nv_rs_edu_guest` condition as `crate::gp106_owner`; the EDU guest build
+/// compiles this module but has no pool to route them to.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn prepare(pci: *mut c_void, inputs: Inputs) -> Result<(), i32> {
     unsafe { crate::gp106_owner::prepare_bar2(pci, inputs) }
@@ -286,12 +292,14 @@ pub(crate) unsafe fn prepare(pci: *mut c_void, inputs: Inputs) -> Result<(), i32
 
 /// Activate the GPU's reservation under the node lock, taking the register
 /// lease inside it.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn activate_owned(lease: &GpuLease, default_us: u32) -> Result<(), i32> {
     unsafe { crate::gp106_owner::activate_bar2(lease, default_us) }
 }
 
 /// Tear the GPU's reservation down and release its tokens.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn teardown_owned(lease: &GpuLease, default_us: u32) -> Result<(), i32> {
     unsafe { crate::gp106_owner::teardown_bar2(lease, default_us) }

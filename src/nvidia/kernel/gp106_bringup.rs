@@ -118,6 +118,48 @@ pub(crate) fn upload(lease: &GpuLease) -> Result<(), i32> {
     unsafe { crate::gp106_owner::upload_acr(lease) }
 }
 
+/// Keeps the GP106 runtime worker parked after its acceptance run, the way the
+/// legacy pre-GSP path does for Maxwell/Pascal. `nv_rs_runtime_park_wait` drops
+/// the caller's RM API lock while parked and takes it back when stop is
+/// requested, so the caller must hold that lock across this call; the worker
+/// kthread turns a successful open that never parked into `-EIO`, which is why
+/// the park belongs to the success path and not to the cleanup path.
+///
+/// A failed boot returns its own errno without parking, and an already
+/// certified re-entry reaches the park the same way: `boot` reports success
+/// without touching the hardware.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn park_after_boot<W, G, H, T>(
+    boot: Result<(), i32>,
+    mut event: W,
+    mut gr_reset: G,
+    mut hshub: H,
+    mut tick: T,
+) -> Result<(), i32>
+where
+    W: FnMut() -> i32,
+    G: FnMut(i32),
+    H: FnMut(i32),
+    T: FnMut(),
+{
+    boot?;
+    loop {
+        match event() {
+            // Stop request served: the RM API lock is held again.
+            0 => return Ok(()),
+            // GR reset and display-hub updates have no GP106 owner in this
+            // memory-only path, so they are completed unsupported, as the
+            // legacy pre-GSP loop completes them.
+            1 => gr_reset(-95),
+            3 => hshub(-95),
+            // No request this second.
+            2 => tick(),
+            _ => return Ok(()),
+        }
+    }
+}
+
 #[cfg(not(any(test, nv_rs_edu_guest)))]
 pub(crate) fn boot_with_wait<S: nv_rs_core::gpu::thread_timeout::Services>(
     lease: &GpuLease,

@@ -129,10 +129,14 @@ pub(crate) struct Run {
     pub fields: control::ResetFields,
     pub diagnostics: Diagnostics,
     disabled_for_cleanup: bool,
+    /// The disable phase cleared the PMC enable bit but its interface scrub did
+    /// not report completion. Kept separately from that bit so a retry still has
+    /// to confirm the scrub instead of reading the cleared bit as "stopped".
+    interface_scrub_pending: bool,
 }
 impl Run {
     pub(crate) fn needs_stop(&self) -> bool {
-        self.needs_disable() || self.irq_pending()
+        self.needs_disable() || self.interface_scrub_pending || self.irq_pending()
     }
 
     fn needs_disable(&self) -> bool {
@@ -150,6 +154,7 @@ impl Run {
             removal: Removal::new(),
             bar2_slots: Bar2Slots::empty(),
             disabled_for_cleanup: false,
+            interface_scrub_pending: false,
             fields: control::ResetFields {
                 capable: false,
                 flag_3ab: false,
@@ -701,6 +706,32 @@ impl<R: RegisterIo> tlb::Io for StopIo<'_, R> {
     }
 }
 
+/// The interface-scrub busy bits of the SEC2 interface (`BASE + 0x10c`, bits
+/// 2:1) that the disable phase of `_nv028467rm` waits on.
+const INTERFACE_SCRUB_STATUS: u32 = boot::BASE + 0x10c;
+const INTERFACE_SCRUB_BUSY: u32 = 6;
+/// Timeout line of the original interface-scrub wait, reused for the retry.
+const INTERFACE_SCRUB_LINE: u32 = 0x56;
+
+/// Waits for the interface scrub of an earlier disable phase to complete
+/// without pulsing the interface again. Only the status poll of that sequence
+/// is repeated: the PMC enable bit is already clear, so a second
+/// `control::reset` would skip the scrub and report it as never started.
+fn confirm_interface_scrub(io: &mut impl control::Io) -> Result<NvStatus, i32> {
+    let mut timer = io.timeout_start().map_err(|_| -5)?;
+    loop {
+        if io.read32(INTERFACE_SCRUB_STATUS).map_err(|_| -5)? & INTERFACE_SCRUB_BUSY == 0 {
+            return Ok(NvStatus::OK);
+        }
+        let status = io
+            .timeout_check(&mut timer, INTERFACE_SCRUB_LINE)
+            .map_err(|_| -5)?;
+        if status != NvStatus::OK {
+            return Ok(status);
+        }
+    }
+}
+
 /// Explicit recovery after a halt timeout: run the disable phase of
 /// `_nv028467rm(gpu, falcon, 0)` so SEC2 is confirmed stopped before the owner
 /// tears down BAR2 or deactivates the slot.
@@ -728,7 +759,22 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
         default_us,
     };
     let outcome = (|| {
-        if run.needs_disable() {
+        if run.interface_scrub_pending {
+            // The previous disable phase already cleared the PMC enable bit, so
+            // `control::reset` would skip its scrub and report it as never
+            // started. Keep waiting for that scrub before owning the stop.
+            let engine_mask = metadata.sec2_engine.ok_or(-22)?.enable_mask;
+            let scrub = confirm_interface_scrub(&mut io)?;
+            if scrub != NvStatus::OK {
+                return Err(status_errno(scrub));
+            }
+            run.interface_scrub_pending = false;
+            if io.read32(0x200).map_err(|_| -5)? & engine_mask != 0 {
+                return Err(-5);
+            }
+            run.state.resources.running = false;
+            run.disabled_for_cleanup = true;
+        } else if run.needs_disable() {
             let engine_mask = metadata.sec2_engine.ok_or(-22)?.enable_mask;
             let boot0 = io.read32(0).map_err(|_| -5)?;
             let inputs = control::ResetInputs {
@@ -745,8 +791,10 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
             if let Some(scrub) = status.interface_scrub
                 && scrub != NvStatus::OK
             {
+                run.interface_scrub_pending = true;
                 return Err(status_errno(scrub));
             }
+            run.interface_scrub_pending = false;
             if io.read32(0x200).map_err(|_| -5)? & engine_mask != 0 {
                 return Err(-5);
             }

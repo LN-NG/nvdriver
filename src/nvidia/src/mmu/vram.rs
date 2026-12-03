@@ -279,6 +279,11 @@ impl Probe {
     pub fn recovery_required(&self) -> bool {
         self.wpr_selector.is_some() || self.vpr_selector.is_some()
     }
+    /// The selectors a failed `discover` still owes the hardware, so a caller
+    /// can keep that restore pending after this probe leaves its own frame.
+    pub fn pending_selectors(&self) -> (Option<u32>, Option<u32>) {
+        (self.wpr_selector, self.vpr_selector)
+    }
     pub fn recover(&mut self, io: &mut impl Registers) -> Result<(), Error> {
         if let Some(selector) = self.wpr_selector {
             io.write32(0x100cd4, selector).map_err(Error::Register)?;
@@ -642,6 +647,62 @@ mod tests {
         assert_eq!(probe.discover(&mut io), Err(Error::VprScrubRequired));
         assert!(!probe.recovery_required());
         assert_eq!((io.wpr, io.vpr), (5, 7));
+    }
+
+    #[test]
+    fn clamped_discovery_bounds_the_gp106_bootstrap_pool() {
+        // The GP106 bootstrap path hands the owner the ceiling-clamped
+        // discovery, so the pool serves only below that ceiling and refuses the
+        // rest instead of addressing past it.
+        let mut reg_io = io();
+        let disc = Probe::new().discover(&mut reg_io).unwrap();
+        assert_eq!(disc.bytes(), 8u64 << 20);
+        let clamped = disc.with_vram_limit_mb(4);
+        let mut heap = crate::mmu::gp106_bootstrap::Heap::<8>::new(clamped).unwrap();
+        assert_eq!(heap.bytes(), 4u64 << 20);
+        assert_eq!(
+            heap.free_ranges().last().map(|&(_, end)| end),
+            Some(4u64 << 20)
+        );
+        assert!(matches!(
+            heap.allocate(4 << 20, 4096),
+            Err(crate::mmu::placement::Error::NoSpace)
+        ));
+        assert_eq!(
+            heap.allocate(0x1000, 4096).map(|a| a.bytes()).ok(),
+            Some(0x1000)
+        );
+        // A ceiling that only leaves the region above the 256 KiB VGA window is
+        // still bounded: the request fails instead of overrunning it.
+        let mut tiny =
+            crate::mmu::gp106_bootstrap::Heap::<8>::new(disc.with_vram_limit_mb(1)).unwrap();
+        assert!(matches!(
+            tiny.allocate(1 << 20, 4096),
+            Err(crate::mmu::placement::Error::NoSpace)
+        ));
+        // 0 keeps the full detected VRAM, WPR ranges included.
+        assert_eq!(disc.with_vram_limit_mb(0), disc);
+    }
+
+    #[test]
+    fn pending_selectors_are_reported_for_a_caller_that_outlives_the_probe() {
+        let mut baseline = io();
+        Probe::new().discover(&mut baseline).unwrap();
+        // Call 10 is the write that moves the WPR selector to 2 for region 0;
+        // the VPR selector was already written back and owes nothing.
+        let mut failing = io();
+        failing.fail = 10;
+        let mut probe = Probe::new();
+        assert!(probe.discover(&mut failing).is_err());
+        assert_eq!(failing.vpr, 7);
+        assert_eq!(probe.pending_selectors(), (Some(5), None));
+        // Discovery stays refused until either the recovery here or the
+        // retained restore of a later frame puts the selector back.
+        assert_eq!(probe.discover(&mut failing), Err(Error::Busy));
+        probe.recover(&mut failing).unwrap();
+        assert_eq!(failing.wpr, 5);
+        assert_eq!(probe.pending_selectors(), (None, None));
+        assert_eq!(baseline.calls, 16);
     }
 
     #[test]
