@@ -1729,53 +1729,54 @@ fn boot_gp106_memory(lease: &GpuLease, runtime: bool) -> Result<(), i32> {
     if lease.pci_identity()?.is_virtfn {
         return Err(-95);
     }
-    let mut guard = unsafe { lease.lock_register_io() }?;
-    let posted = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED)?;
-    unsafe { nv_rs_bringup_note(pci, NOTE_GP106_POST, posted) };
-    if posted & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT == 0 {
-        // DRAM POST is a hardware dependency; do not infer it from capacity.
-        // The existing cold-POST implementation is GV100-specific.
-        return Err(-95);
-    }
+    // The node lock sits above the register lease: the selector slot is taken
+    // before BAR0 is locked and settled after it is released.
+    #[cfg(not(nv_rs_edu_guest))]
+    let (selector, owed) = unsafe { crate::gp106_owner::begin_vram_selector(pci) }?;
+    #[cfg(nv_rs_edu_guest)]
+    let owed: (Option<u32>, Option<u32>) = (None, None);
+    let mut pending = owed;
     let mut probe = vram::Probe::new();
-    let mut io = Gp106MemoryIo {
-        registers: &mut guard,
-        error: None,
-    };
-    // Reserve this device's selector-restore record before `discover` can switch
-    // a selector, so a restore this frame cannot finish always has somewhere to
-    // live. A full table refuses here, before any register is written.
-    #[cfg(not(nv_rs_edu_guest))]
-    let record = crate::gp106_owner::reserve_vram_selector_slot(pci)?;
-    // A previous discovery that aborted before its restore left the WPR/VPR
-    // window switched; finish that restore before switching a selector again.
-    #[cfg(not(nv_rs_edu_guest))]
-    restore_pending_vram_selectors(record, &mut io)?;
-    let facts = match probe.discover(&mut io) {
-        Ok(facts) => {
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::gp106_owner::release_vram_selector_slot(record);
-            facts
+    let discovery = (|| {
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        let posted = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED)?;
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP106_POST, posted) };
+        if posted & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT == 0 {
+            // DRAM POST is a hardware dependency; do not infer it from capacity.
+            // The existing cold-POST implementation is GV100-specific.
+            return Err(-95);
         }
-        Err(error) => {
-            let original = io.error;
-            let _ = probe.recover(&mut io);
-            // Keep whatever restore this frame could not finish, so the next
-            // discovery on this device completes it instead of losing it.
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::gp106_owner::settle_vram_selector_slot(record, probe.pending_selectors());
-            return Err(original.or(io.error).unwrap_or(match error {
-                vram::Error::VprScrubRequired => -95,
-                _ => -5,
-            }));
+        let mut io = Gp106MemoryIo {
+            registers: &mut guard,
+            error: None,
+        };
+        // A previous discovery on this device left the WPR/VPR window switched:
+        // finish that restore before this one switches a selector again.
+        pending = restore_vram_selectors(&mut io, pending);
+        if pending.0.is_some() || pending.1.is_some() {
+            return Err(io.error.unwrap_or(-5));
         }
-    };
+        match probe.discover(&mut io) {
+            Ok(facts) => Ok(facts),
+            Err(error) => {
+                let original = io.error;
+                let _ = probe.recover(&mut io);
+                pending = probe.pending_selectors();
+                Err(original.or(io.error).unwrap_or(match error {
+                    vram::Error::VprScrubRequired => -95,
+                    _ => -5,
+                }))
+            }
+        }
+    })();
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe { crate::gp106_owner::finish_vram_selector(selector, pci, pending) };
+    let facts = discovery?;
     // The opt-in ceiling clamps the discovered size downward for both the note
     // and the owner's heap. `0` keeps the full detected VRAM, and the hardware
     // WPR ranges stay exactly as discovered.
     let facts = facts.with_vram_limit_mb(effective_vram_limit_mb(pci));
     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FB_MIB, (facts.bytes() >> 20) as u32) };
-    drop(guard);
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         unsafe {
@@ -2792,30 +2793,27 @@ const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
 
 static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
 
-/// Writes back the selectors this device's record still owes, in the order
-/// `vram::Probe::recover` uses, and clears each one as soon as its write lands
-/// so a partial restore never repeats a selector.
-#[cfg(not(nv_rs_edu_guest))]
+/// Writes back what a previous discovery on this device still owes, in
+/// `vram::Probe::recover` order, and reports whatever is left.
 #[inline(never)]
-fn restore_pending_vram_selectors(record: usize, io: &mut Gp106MemoryIo<'_>) -> Result<(), i32> {
-    use crate::gp106_owner::{NO_VRAM_SELECTOR, VramSelector};
+fn restore_vram_selectors(
+    io: &mut Gp106MemoryIo<'_>,
+    pending: (Option<u32>, Option<u32>),
+) -> (Option<u32>, Option<u32>) {
     use nv_rs_core::mmu::pramin::Registers as _;
-    let Some((wpr, vpr)) = crate::gp106_owner::pending_vram_selectors(record) else {
-        return Ok(());
-    };
-    if wpr != NO_VRAM_SELECTOR {
+    let mut remaining = pending;
+    if let Some(wpr) = remaining.0 {
         if io.write32(0x100cd4, wpr).is_err() {
-            return Err(io.error.unwrap_or(-5));
+            return remaining;
         }
-        crate::gp106_owner::clear_pending_vram_selector(record, VramSelector::Wpr);
+        remaining.0 = None;
     }
-    if vpr != NO_VRAM_SELECTOR {
-        if io.write32(0x100cd0, vpr).is_err() {
-            return Err(io.error.unwrap_or(-5));
-        }
-        crate::gp106_owner::clear_pending_vram_selector(record, VramSelector::Vpr);
+    if let Some(vpr) = remaining.1
+        && io.write32(0x100cd0, vpr).is_ok()
+    {
+        remaining.1 = None;
     }
-    Ok(())
+    remaining
 }
 
 fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {

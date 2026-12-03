@@ -218,14 +218,25 @@ def _overlaps(first, second):
     return first == second or first.is_relative_to(second) or second.is_relative_to(first)
 
 
+def _views(path):
+    """Every path one target can be reached through: as written, with its parent
+    resolved, and with its own entries resolved."""
+    views = []
+    for view in (Path(os.path.abspath(path)), path.parent.resolve() / path.name, path.resolve()):
+        if view not in views:
+            views.append(view)
+    return views
+
+
 def reject_conflicting_targets(arguments):
     """Refuse a run whose output paths overlap before anything is written.
 
     `--family all --out .../gp106-acr.fw` would otherwise write the GV100
     container first and overwrite it with the GP106 pack, leaving a container
     that matches neither `--check` result. A nested target is the same defect
-    one directory down (`--manifest .../gp106-acr.fw/manifest.json`), and a write
-    that lands on the `--rm-object` input would destroy the data being read.
+    one directory down (`--manifest .../gp106-acr.fw/manifest.json`), a symlink
+    can alias it through the parent directory, and a write that lands on the
+    `--rm-object` input would destroy the data being read.
     """
     targets = []
     if arguments.family in ("gv100", "all"):
@@ -233,19 +244,19 @@ def reject_conflicting_targets(arguments):
         targets.append(("the GV100 manifest (--manifest)", arguments.manifest))
     for family_name in selected_families(arguments):
         targets.append((f"{family_name}.fw", package_path(arguments, family_name)))
-    resolved = [(label, path, path.resolve()) for label, path in targets]
-    for index, (label, path, key) in enumerate(resolved):
-        for other_label, other_path, other in resolved[index + 1:]:
-            if _overlaps(key, other):
+    resolved = [(label, path, _views(path)) for label, path in targets]
+    for index, (label, path, views) in enumerate(resolved):
+        for other_label, other_path, other_views in resolved[index + 1:]:
+            if any(_overlaps(a, b) for a in views for b in other_views):
                 raise SystemExit(
                     f"{label} ({path}) and {other_label} ({other_path}) overlap; "
                     "choose paths that neither alias nor contain each other"
                 )
     if arguments.check:
         return
-    source = arguments.rm_object.resolve()
-    for label, path, key in resolved:
-        if _overlaps(key, source):
+    source_views = _views(arguments.rm_object)
+    for label, path, views in resolved:
+        if any(_overlaps(view, source) for view in views for source in source_views):
             raise SystemExit(
                 f"{label} ({path}) overlaps the --rm-object input {arguments.rm_object}; "
                 "writing there would overwrite the object being read"

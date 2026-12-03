@@ -9,11 +9,7 @@
 //! `lease.lock_register_io()` (`p->access`) -> `software_manager`.
 //! Never call the locking helpers here while holding `lease.lock_register_io()`
 //! or `nv_rs_rmapi_node_lock()`.
-use core::{
-    ffi::c_void,
-    ptr,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
-};
+use core::{ffi::c_void, ptr};
 
 use nv_rs_core::{
     gpu::{firmware_pack::Pack, firmware_unpack::Workspace, registers::RegisterIo},
@@ -28,150 +24,122 @@ use crate::gp106_acr_resources::{CpuImage, Prepared};
 
 const MAX_GPUS: usize = 8;
 
-/// A WPR/VPR selector restore a failed discovery still owes the hardware.
-/// `NO_VRAM_SELECTOR` means that selector owes nothing.
-pub(crate) const NO_VRAM_SELECTOR: u32 = u32::MAX;
-
-/// Which of the two selectors a caller just wrote back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum VramSelector {
-    Wpr,
-    Vpr,
-}
-
-/// One restore record, keyed by the device instance that owes it and by its
-/// BDF, so device removal can drop it even when the token is about to be freed.
-/// The records are lock-free: they are touched while the caller holds the
-/// register lease, which is below `nv_rs_rmapi_node_lock` in the lock order.
+/// The WPR/VPR selectors one discovery still owes the hardware. A slot is
+/// `in_flight` from the moment discovery may switch a selector until the owner
+/// has recorded what it could not restore, so removal cannot hand the same slot
+/// to another device. Reached only under `nv_rs_rmapi_node_lock`.
 struct VramSelectorRecord {
-    pci: AtomicUsize,
-    gpu_id: AtomicU32,
-    wpr: AtomicU32,
-    vpr: AtomicU32,
+    pci: *mut c_void,
+    gpu_id: u32,
+    wpr: Option<u32>,
+    vpr: Option<u32>,
+    in_flight: bool,
+    dropped: bool,
 }
 
-#[allow(clippy::declare_interior_mutable_const)]
 const EMPTY_VRAM_SELECTOR_RECORD: VramSelectorRecord = VramSelectorRecord {
-    pci: AtomicUsize::new(0),
-    gpu_id: AtomicU32::new(u32::MAX),
-    wpr: AtomicU32::new(NO_VRAM_SELECTOR),
-    vpr: AtomicU32::new(NO_VRAM_SELECTOR),
+    pci: ptr::null_mut(),
+    gpu_id: u32::MAX,
+    wpr: None,
+    vpr: None,
+    in_flight: false,
+    dropped: false,
 };
 
 /// Same capacity as `RETAINED_GDDR5X_BASELINES`: `.bss` only, no stack.
-static VRAM_SELECTOR_RECORDS: [VramSelectorRecord; 16] = [EMPTY_VRAM_SELECTOR_RECORD; 16];
+static mut VRAM_SELECTOR_RECORDS: [VramSelectorRecord; 16] = [EMPTY_VRAM_SELECTOR_RECORD; 16];
 
-fn record_of(slot: usize) -> Option<&'static VramSelectorRecord> {
-    VRAM_SELECTOR_RECORDS.get(slot)
+#[inline]
+unsafe fn selector_records() -> &'static mut [VramSelectorRecord; 16] {
+    unsafe { &mut *ptr::addr_of_mut!(VRAM_SELECTOR_RECORDS) }
 }
 
-/// Reserves this device's restore record before `discover` can switch a
-/// selector, so a failed restore always has somewhere to live. A device that
-/// already owns a record reuses it; `-ENOSPC` when all 16 still owe a restore.
-pub(crate) fn reserve_vram_selector_slot(pci: *mut c_void) -> Result<usize, i32> {
-    let key = pci as usize;
-    if key == 0 {
+/// Marks this device's slot in flight and hands back the restore a previous
+/// attempt left. Must run before the register lease is taken; `-ENOSPC` when all
+/// 16 slots are in flight or still owe a restore.
+/// # Safety
+/// Caller must not hold `nv_rs_rmapi_node_lock` or `lease.lock_register_io()`.
+pub(crate) unsafe fn begin_vram_selector(
+    pci: *mut c_void,
+) -> Result<(usize, (Option<u32>, Option<u32>)), i32> {
+    if pci.is_null() {
         return Err(-22);
     }
-    let mut free = None;
-    for (index, record) in VRAM_SELECTOR_RECORDS.iter().enumerate() {
-        let held = record.pci.load(Ordering::Acquire);
-        if held == key {
-            return Ok(index);
-        }
-        if held == 0 && free.is_none() {
-            free = Some(index);
-        }
+    let _guard = NodeLockGuard::acquire();
+    let records = unsafe { selector_records() };
+    let slot = match records.iter().position(|record| record.pci == pci) {
+        Some(slot) => slot,
+        None => records
+            .iter()
+            .position(|record| record.pci.is_null())
+            .ok_or(-28)?,
+    };
+    let record = &mut records[slot];
+    if record.in_flight {
+        return Err(-16);
     }
-    let index = free.ok_or(-28)?;
-    let record = &VRAM_SELECTOR_RECORDS[index];
-    record
-        .pci
-        .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| -28)?;
-    record
-        .gpu_id
-        .store(unsafe { nv_rs_pci_gpu_id(pci) }, Ordering::Release);
-    Ok(index)
+    record.pci = pci;
+    record.gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    record.in_flight = true;
+    record.dropped = false;
+    Ok((slot, (record.wpr, record.vpr)))
 }
 
-/// Releases a record that owes nothing.
-pub(crate) fn release_vram_selector_slot(slot: usize) {
-    if let Some(record) = record_of(slot) {
-        record.wpr.store(NO_VRAM_SELECTOR, Ordering::Release);
-        record.vpr.store(NO_VRAM_SELECTOR, Ordering::Release);
-        record.gpu_id.store(u32::MAX, Ordering::Release);
-        record.pci.store(0, Ordering::Release);
-    }
-}
-
-/// The selectors this record still owes, or `None` when the slot is unused.
-pub(crate) fn pending_vram_selectors(slot: usize) -> Option<(u32, u32)> {
-    let record = record_of(slot)?;
-    (record.pci.load(Ordering::Acquire) != 0).then(|| {
-        (
-            record.wpr.load(Ordering::Acquire),
-            record.vpr.load(Ordering::Acquire),
-        )
-    })
-}
-
-/// Clears one selector as soon as its write landed, so a partial restore never
-/// writes the same value twice.
-pub(crate) fn clear_pending_vram_selector(slot: usize, selector: VramSelector) {
-    if let Some(record) = record_of(slot) {
-        match selector {
-            VramSelector::Wpr => record.wpr.store(NO_VRAM_SELECTOR, Ordering::Release),
-            VramSelector::Vpr => record.vpr.store(NO_VRAM_SELECTOR, Ordering::Release),
-        }
-    }
-}
-
-/// Keeps whatever restore this attempt could not finish, or frees the record
-/// when nothing is owed.
-pub(crate) fn settle_vram_selector_slot(slot: usize, pending: (Option<u32>, Option<u32>)) {
-    let wpr = pending.0.unwrap_or(NO_VRAM_SELECTOR);
-    let vpr = pending.1.unwrap_or(NO_VRAM_SELECTOR);
-    if wpr == NO_VRAM_SELECTOR && vpr == NO_VRAM_SELECTOR {
-        release_vram_selector_slot(slot);
+/// Records what this attempt could not restore, or frees the slot when it owes
+/// nothing. A slot a removal dropped meanwhile is freed here, not before.
+/// # Safety
+/// Caller must not hold `nv_rs_rmapi_node_lock` or `lease.lock_register_io()`.
+pub(crate) unsafe fn finish_vram_selector(
+    slot: usize,
+    pci: *mut c_void,
+    pending: (Option<u32>, Option<u32>),
+) {
+    let _guard = NodeLockGuard::acquire();
+    let Some(record) = unsafe { selector_records() }.get_mut(slot) else {
+        return;
+    };
+    if record.pci != pci || !record.in_flight {
         return;
     }
-    if let Some(record) = record_of(slot) {
-        record.wpr.store(wpr, Ordering::Release);
-        record.vpr.store(vpr, Ordering::Release);
-    }
-}
-
-fn drop_record(record: &VramSelectorRecord) {
-    record.wpr.store(NO_VRAM_SELECTOR, Ordering::Release);
-    record.vpr.store(NO_VRAM_SELECTOR, Ordering::Release);
-    record.gpu_id.store(u32::MAX, Ordering::Release);
-    record.pci.store(0, Ordering::Release);
-}
-
-/// Drops the restore record of a device instance, so a later allocation at the
-/// same address cannot replay a selector restore that instance never made.
-pub(crate) fn clear_vram_selector_records(pci: *mut c_void) {
-    let key = pci as usize;
-    if key == 0 {
+    if record.dropped || (pending.0.is_none() && pending.1.is_none()) {
+        *record = EMPTY_VRAM_SELECTOR_RECORD;
         return;
     }
-    for record in VRAM_SELECTOR_RECORDS.iter() {
-        if record.pci.load(Ordering::Acquire) == key {
-            drop_record(record);
+    record.wpr = pending.0;
+    record.vpr = pending.1;
+    record.in_flight = false;
+}
+
+/// Drops the restore record of one device. An in-flight discovery keeps its
+/// token and frees the slot itself, so a removal cannot reuse it underneath.
+fn drop_vram_selector_record(pci: *mut c_void) {
+    if pci.is_null() {
+        return;
+    }
+    for record in unsafe { selector_records() }.iter_mut() {
+        if record.pci == pci {
+            if record.in_flight {
+                record.dropped = true;
+            } else {
+                *record = EMPTY_VRAM_SELECTOR_RECORD;
+            }
         }
     }
 }
 
-/// Drops every record of one BDF, including a record whose device never got as
-/// far as a slot (discovery failed before `prepare_memory`).
-fn clear_vram_selector_records_of_gpu(gpu_id: u32) {
+/// Same for every record of one BDF, including one whose device never got a
+/// slot because discovery failed first.
+fn drop_vram_selector_records_of_gpu(gpu_id: u32) {
     if gpu_id == u32::MAX {
         return;
     }
-    for record in VRAM_SELECTOR_RECORDS.iter() {
-        if record.gpu_id.load(Ordering::Acquire) == gpu_id {
-            drop_record(record);
+    for record in unsafe { selector_records() }.iter_mut() {
+        if record.gpu_id == gpu_id {
+            if record.in_flight {
+                record.dropped = true;
+            } else {
+                *record = EMPTY_VRAM_SELECTOR_RECORD;
+            }
         }
     }
 }
@@ -233,7 +201,7 @@ impl Slot {
         }
         // A retired device instance owes no selector restore: a new allocation
         // at the same address starts clean.
-        clear_vram_selector_records(self.pci);
+        drop_vram_selector_record(self.pci);
         self.acr = None;
         self.memory_ready = false;
         self.pci = ptr::null_mut();
@@ -591,7 +559,7 @@ impl Pool {
         }
         // A removed device owes no selector restore even when it never got a
         // slot because discovery failed first.
-        clear_vram_selector_records_of_gpu(gpu_id);
+        drop_vram_selector_records_of_gpu(gpu_id);
     }
 
     /// Retires the slot of one device instance only.
@@ -607,8 +575,15 @@ impl Pool {
         for slot in &mut self.slots {
             slot.deactivate();
         }
-        for record in VRAM_SELECTOR_RECORDS.iter() {
-            drop_record(record);
+        for record in unsafe { selector_records() }.iter_mut() {
+            if record.pci.is_null() {
+                continue;
+            }
+            if record.in_flight {
+                record.dropped = true;
+            } else {
+                *record = EMPTY_VRAM_SELECTOR_RECORD;
+            }
         }
     }
 }
