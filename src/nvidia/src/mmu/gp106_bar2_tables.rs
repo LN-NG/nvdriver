@@ -113,6 +113,27 @@ impl Reservation {
     /// reservation cannot overlap VGA, the existing WPR, the HS image, the WPR
     /// primary/shadow or the SEC2 pages.
     pub fn allocate(heap: &mut Heap, inputs: Inputs) -> Result<Self, NvStatus> {
+        Self::reserve(heap, inputs, Self::new)
+    }
+
+    /// Reserve directly in the owner's storage to avoid moving a reservation
+    /// through a by-value Result on the kernel stack.
+    #[inline(never)]
+    pub fn allocate_into(
+        heap: &mut Heap,
+        inputs: Inputs,
+        reservation: &mut core::mem::MaybeUninit<Self>,
+    ) -> Result<(), NvStatus> {
+        Self::reserve(heap, inputs, |plan, reserved, verify| {
+            reservation.write(Self::new(plan, reserved, verify));
+        })
+    }
+
+    fn reserve<T>(
+        heap: &mut Heap,
+        inputs: Inputs,
+        save: impl FnOnce(Plan, Allocation, Allocation) -> T,
+    ) -> Result<T, NvStatus> {
         let bytes = reserved_bytes(&inputs)?;
         let reserved = heap
             .allocate(bytes, PAGE)
@@ -151,13 +172,17 @@ impl Reservation {
             let _ = heap.release(reserved);
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        Ok(Self {
+        Ok(save(plan, reserved, verify))
+    }
+
+    fn new(plan: Plan, reserved: Allocation, verify: Allocation) -> Self {
+        Self {
             plan,
             reserved: Some(reserved),
             verify: Some(verify),
             window: pramin::Window::new(),
             state: State::Unmapped,
-        })
+        }
     }
     pub const fn plan(&self) -> &Plan {
         &self.plan

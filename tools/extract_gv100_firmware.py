@@ -96,6 +96,8 @@ LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
     "gp10x": (0x1143150, 0x1143308, 0x1143768),
+    # GP106 HS, SEC2 bootstrap, PMU LS, SEC2 LS; the PMU LS signature is direct.
+    "gp106-acr": (0x1143150, 0x11401d8, 0x1143768, 0x11404c8),
 }
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -186,9 +188,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-    parser.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
+    parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
                         default="gv100",
-                        help="target firmware family to extract (default: gv100; 'all' extracts gv100+gm20x+gp100+gp10x)")
+                        help="firmware family to extract (default: gv100; 'all' extracts every pack)")
     parser.add_argument("--out", type=Path,
                         default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
     parser.add_argument("--manifest", type=Path,
@@ -334,6 +336,8 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        if family_name == "gp106-acr":
+            fam_records.append(descriptor(0x114b120))
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
@@ -356,7 +360,7 @@ def main(argv=None) -> int:
         print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
 
     if arguments.family == "all":
-        for fam in ("gm20x", "gp100", "gp10x"):
+        for fam in LEGACY_FAMILY_BUNDLES:
             build_legacy_pack(fam)
     elif arguments.family in LEGACY_FAMILY_BUNDLES:
         build_legacy_pack(arguments.family)

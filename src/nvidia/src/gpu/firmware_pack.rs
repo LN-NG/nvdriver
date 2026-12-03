@@ -25,7 +25,35 @@ pub enum Error {
     Duplicate(u32),
     /// A stored-only record whose declared and stored sizes differ.
     Size(u32),
+    /// The GP106 ACR inventory requires the selected 580.178.04 object.
+    Source,
+    /// A required GP106 descriptor is absent or carries different metadata.
+    Gp106Descriptor(u32),
 }
+
+const SOURCE_580_178_04: [u8; 32] = [
+    0x52, 0x69, 0xa2, 0x3f, 0xfb, 0xa1, 0x9a, 0x17, 0xfe, 0x16, 0xf0, 0x76, 0x46, 0x3e, 0x7a, 0xd4,
+    0x15, 0x12, 0x54, 0x65, 0x94, 0x41, 0xd1, 0x71, 0x1b, 0xee, 0x6c, 0x62, 0x21, 0xff, 0x6f, 0x4b,
+];
+
+// Descriptor, bundle, tag, decoded size, stored size and flags, from the
+// GP106 getters in tools/gp106/acr_firmware.py and tools/gp106/ls_firmware.py.
+const GP106_ACR_RECORDS: [(u32, u32, u32, u32, usize, u32); 14] = [
+    (0x114fcb0, 0x1143150, 0x23, 0x4300, 0x1d94, 0xb),
+    (0x114fcc8, 0x1143150, 0x18, 0x24, 0x1b, 0xb),
+    (0x114fce0, 0x1143150, 0x3d, 0x10, 0x10, 0xa),
+    (0x114fcf8, 0x1143150, 0x39, 0x10, 0x10, 0xa),
+    (0x114fd10, 0x1143150, 0x3b, 4, 4, 0xa),
+    (0x114fd28, 0x1143150, 0x3a, 4, 4, 0xa),
+    (0x1153d60, 0x11401d8, 0x23, 0x300, 0x12f, 0xb),
+    (0x1153d78, 0x11401d8, 0x12, 0x18, 0x18, 2),
+    (0x114f680, 0x1143768, 0x12, 0x3ac, 0x2a7, 0xb),
+    (0x114f698, 0x1143768, 0x23, 0x49500, 0x1ec50, 0xb),
+    (0x1153af0, 0x11404c8, 0x23, 0x36100, 0x159d1, 0xb),
+    (0x1153b08, 0x11404c8, 0x12, 0x290, 0x142, 0xb),
+    (0x1153b20, 0x11404c8, 0x27, 0xc0, 0xc0, 2),
+    (0x114b120, 0, 0, 0xc0, 0xc0, 2),
+];
 
 #[derive(Clone, Copy)]
 pub struct Record<'a> {
@@ -113,6 +141,38 @@ impl<'a> Pack<'a> {
 
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Validate the GP106-only inventory before allocating decode buffers.
+    /// Source and record metadata select the format. The Falcon authenticates
+    /// the firmware payload.
+    #[inline(never)]
+    pub fn check_gp106_acr(&self) -> Result<(), Error> {
+        if (16..PREFIX)
+            .step_by(4)
+            .any(|offset| word(self.bytes, offset) != word(&SOURCE_580_178_04, offset - 16))
+        {
+            return Err(Error::Source);
+        }
+        if self.len() as usize != GP106_ACR_RECORDS.len() {
+            return Err(Error::RecordCount);
+        }
+        for &(descriptor, bundle, tag, decoded, stored, flags) in &GP106_ACR_RECORDS {
+            let record = self
+                .descriptor(descriptor)
+                .ok_or(Error::Gp106Descriptor(descriptor))?;
+            if (
+                record.bundle,
+                record.tag,
+                record.header.decoded_size,
+                record.stored.len(),
+                record.header.flags,
+            ) != (bundle, tag, decoded, stored, flags)
+            {
+                return Err(Error::Gp106Descriptor(descriptor));
+            }
+        }
+        Ok(())
     }
 
     pub fn record(&self, index: u32) -> Option<Record<'a>> {
@@ -207,6 +267,40 @@ mod tests {
         assert!(pack.descriptor(0x1234).is_none());
         assert!(pack.tagged(0x11430c8, 0x24).is_none());
         assert!(pack.record(2).is_none());
+    }
+
+    #[test]
+    fn gp106_inventory_requires_the_loader_and_exact_record_metadata() {
+        let payloads: Vec<_> = GP106_ACR_RECORDS
+            .iter()
+            .map(|&(_, _, _, _, stored, _)| std::vec![0; stored])
+            .collect();
+        let rows: Vec<_> = GP106_ACR_RECORDS
+            .iter()
+            .zip(&payloads)
+            .map(|(&(desc, bundle, tag, size, _, flags), payload)| {
+                (desc, bundle, tag, size, flags, payload.as_slice())
+            })
+            .collect();
+        let mut bytes = build(&rows);
+        assert_eq!(
+            Pack::parse(&bytes).unwrap().check_gp106_acr(),
+            Err(Error::Source)
+        );
+        bytes[16..PREFIX].copy_from_slice(&SOURCE_580_178_04);
+        assert_eq!(Pack::parse(&bytes).unwrap().check_gp106_acr(), Ok(()));
+        let loader_header = PREFIX + 7 * RECORD;
+        bytes[loader_header + 8] = 0x23;
+        assert_eq!(
+            Pack::parse(&bytes).unwrap().check_gp106_acr(),
+            Err(Error::Gp106Descriptor(0x1153d78))
+        );
+        let mut missing = build(&rows[..8]);
+        missing[16..PREFIX].copy_from_slice(&SOURCE_580_178_04);
+        assert_eq!(
+            Pack::parse(&missing).unwrap().check_gp106_acr(),
+            Err(Error::RecordCount)
+        );
     }
 
     #[test]

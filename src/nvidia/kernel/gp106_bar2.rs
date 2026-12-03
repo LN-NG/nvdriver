@@ -21,8 +21,10 @@ use nv_rs_core::{
     gpu::registers::RegisterIo,
     mmu::{
         bar2_setup::{self, Plan},
+        gp106,
         gp106_bar2_tables::{Bar2Tables, Inputs, Reservation, State},
         gp106_sec2::Mapping,
+        placement,
     },
 };
 
@@ -62,6 +64,35 @@ unsafe extern "C" {
 pub(crate) trait LockedDevice: RegisterIo {
     fn pci_token(&self) -> *mut c_void;
 }
+
+/// _nv039315rm / _nv039317rm aperture inputs and the _nv039600rm
+/// default window for an attached, normal GP106 physical function.
+pub(crate) fn inputs<R: RegisterIo>(registers: &mut R, framebuffer: u64) -> Result<Inputs, i32> {
+    let hidden = gp106::hidden_aperture_bytes(
+        |offset| registers.read32(offset),
+        gp106::HiddenConfig::PHYSICAL,
+    )
+    .map_err(|_| -5)?;
+    let ranges = placement::hidden_range(
+        placement::Bar2Ranges {
+            visible_limit: placement::DEFAULT_VISIBLE_LIMIT,
+            hidden_base: 0,
+            hidden_limit: 0,
+        },
+        || Ok(hidden),
+    )
+    .map_err(|_| -22)?;
+    Ok(Inputs {
+        visible_limit: ranges.visible_limit,
+        hidden_base: ranges.hidden_base,
+        hidden_limit: ranges.hidden_limit,
+        rm_aperture_limit: placement::DEFAULT_RM_APERTURE_LIMIT,
+        default_window: (framebuffer.div_ceil(0x10_0000) << 20)
+            .checked_sub(0x10_0000)
+            .ok_or(-22)?,
+    })
+}
+
 /// Device access of the three bring-up steps: BAR0 registers through the
 /// caller's locked view, BAR2 through the aperture `activate` mapped.
 pub(crate) struct Bar2Io<'a, R: RegisterIo> {
@@ -148,8 +179,9 @@ pub(crate) fn activate<R: RegisterIo>(
         State::Unmapped | State::Mapped => {}
     }
     if !reservation.state().retained() {
-        if unsafe { nv_rs_pci_bar2_map(pci, reservation.plan().bar2_mapping_bytes()) } != 0 {
-            return Err(-5);
+        let errno = unsafe { nv_rs_pci_bar2_map(pci, reservation.plan().bar2_mapping_bytes()) };
+        if errno != 0 {
+            return Err(errno);
         }
         reservation.set_state(State::Mapped);
     }

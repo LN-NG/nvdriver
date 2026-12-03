@@ -100,7 +100,9 @@ impl LoadedPack {
     /// # Safety
     /// Same PCI owner and process-context contract as [`Self::request_gv100`].
     pub unsafe fn request_gp106_acr(pci: *mut c_void) -> Result<Self, Error> {
-        unsafe { Self::request_named(pci, GP106_ACR) }
+        let loaded = unsafe { Self::request_named(pci, GP106_ACR) }?;
+        loaded.pack()?.check_gp106_acr().map_err(Error::Format)?;
+        Ok(loaded)
     }
 
     /// Load and validate the Maxwell/Pascal pre-GSP container for `chip_id`.

@@ -1,10 +1,17 @@
-//! GP106 ACR prerequisites independent of the GV100/GR first-open object graph.
+//! GP106 ACR first-open transaction independent of the GV100/GR object graph.
 use crate::{
     firmware_pack::{LoadedPack, Storage},
-    gp106_acr_resources::{CpuImage, WprMetadata},
-    gpu::GpuLease,
+    gp106_acr_resources::{CpuImage, Prepared, WprMetadata},
+    gp106_bar2, gp106_flush,
+    gp106_sec2_exec::{self, Admission},
+    gpu::{GpuLease, LockedGpuRegisters},
 };
-use nv_rs_core::gpu::{firmware_unpack::Workspace, gp106_acr, gp106_wpr, registers::RegisterIo};
+use nv_rs_core::{
+    gpu::{
+        firmware_unpack::Workspace, gp106_acr, gp106_wpr, registers::RegisterIo, timeout::GpuId,
+    },
+    mmu::gp106_bootstrap::Heap,
+};
 
 const NOTE_PREPARED: u32 = 0x4c47_000b;
 
@@ -28,9 +35,6 @@ pub(crate) fn prepare(lease: &GpuLease) -> Result<(), i32> {
         crate::firmware_pack::Error::Format(_) => -22,
     })?;
     let pack = loaded.pack().map_err(|_| -22)?;
-    if !gp106_acr::records_present(&pack) {
-        return Err(-22);
-    }
     let image_size = gp106_acr::scratch_bytes(&pack).map_err(|_| -22)?;
     let loader_size = gp106_acr::loader_scratch_bytes(&pack).map_err(|_| -22)?;
     let workspace = Storage::zeroed(core::mem::size_of::<Workspace>())
@@ -112,4 +116,157 @@ pub(crate) fn prepare(lease: &GpuLease) -> Result<(), i32> {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn upload(lease: &GpuLease) -> Result<(), i32> {
     unsafe { crate::gp106_owner::upload_acr(lease) }
+}
+
+#[cfg(not(any(test, nv_rs_edu_guest)))]
+pub(crate) fn boot_with_wait<S: nv_rs_core::gpu::thread_timeout::Services>(
+    lease: &GpuLease,
+    inputs: crate::gp106_wait::Inputs,
+    registry: &crate::thread_state::Registry,
+    current: &mut crate::thread_state::Entry<'_>,
+    services: &mut S,
+) -> Result<(), i32> {
+    let (gpu, default_us) = inputs.timing().map_err(gp106_sec2_exec::status_errno)?;
+    boot(lease, gpu, default_us, |acr, heap, registers| {
+        let pci = registers.pci_token();
+        let mut hooks = nv_rs_core::gpu::gp106_early::EarlyHooks::default();
+        let mut wait = unsafe {
+            crate::gp106_wait::Wait::new(registers, inputs, registry, current, services, &mut hooks)
+        }
+        .map_err(gp106_sec2_exec::status_errno)?;
+        gp106_sec2_exec::execute_timed(
+            acr,
+            heap,
+            &mut wait,
+            pci,
+            default_us,
+            Admission::physical_pf(),
+        )
+    })
+}
+
+/// The owner holds the node lock and the same GPU's operation lock through
+/// submission and cleanup. Results from a submitted run are terminal for this
+/// owner, even if a later first-open has to finish cleanup.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn boot(
+    lease: &GpuLease,
+    gpu: GpuId,
+    default_us: u32,
+    run: impl FnOnce(&mut Prepared, &mut Heap, &mut LockedGpuRegisters) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let mut retired_pin = None;
+    let outcome = unsafe {
+        crate::gp106_owner::with_acr_heap(lease.pci_token(), |acr, heap| {
+            let mut registers = lease.lock_register_io()?;
+            execute(
+                acr,
+                heap,
+                lease,
+                &mut registers,
+                gpu,
+                default_us,
+                &mut retired_pin,
+                run,
+            )
+        })?
+    };
+    // The DMA owner's final GPU reference can enter the cleanup path.
+    drop(retired_pin);
+    outcome
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn execute(
+    acr: &mut Prepared,
+    heap: &mut Heap,
+    lease: &GpuLease,
+    registers: &mut LockedGpuRegisters,
+    gpu: GpuId,
+    default_us: u32,
+    retired_pin: &mut Option<GpuLease>,
+    run: impl FnOnce(&mut Prepared, &mut Heap, &mut LockedGpuRegisters) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if !acr.cpu.wpr_meta().runtime_cleanup {
+        if acr.acr_certified() {
+            return Ok(());
+        }
+        if acr.run_state().is_some_and(|run| run.state.submitted) {
+            let errno = acr.cpu.wpr_meta().runtime_error;
+            return Err(if errno == 0 { -16 } else { errno });
+        }
+        acr.upload(registers)?;
+        let outcome =
+            bind(acr, heap, lease, registers, default_us).and_then(|()| run(acr, heap, registers));
+        let metadata = acr.metadata_mut();
+        metadata.runtime_error = outcome.err().unwrap_or(0);
+        metadata.runtime_cleanup = true;
+        // SEC2 has recorded the hardware acceptance. Publish it after
+        // first-open has retired its temporary aperture and DMA resources.
+        metadata.acr_certified = false;
+    }
+
+    let errno = acr.cpu.wpr_meta().runtime_error;
+    let cleanup = retire(acr, heap, registers, gpu, default_us, retired_pin);
+    if cleanup.is_ok() {
+        let metadata = acr.metadata_mut();
+        metadata.runtime_cleanup = false;
+        metadata.acr_certified = errno == 0;
+    }
+    if errno != 0 {
+        Err(errno)
+    } else {
+        cleanup
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn bind(
+    acr: &mut Prepared,
+    heap: &mut Heap,
+    lease: &GpuLease,
+    registers: &mut LockedGpuRegisters,
+    default_us: u32,
+) -> Result<(), i32> {
+    let pci = lease.pci_token();
+    unsafe { acr.prepare_flush(lease, registers) }.map_err(gp106_flush::Error::errno)?;
+    acr.program_flush(registers)
+        .map_err(gp106_flush::Error::errno)?;
+    let inputs = gp106_bar2::inputs(registers, heap.bytes())?;
+    acr.prepare_bar2(heap, inputs)?;
+    let reservation = acr.bar2_mut().ok_or(-16)?;
+    gp106_bar2::activate(reservation, registers, pci, default_us)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire(
+    acr: &mut Prepared,
+    heap: &mut Heap,
+    registers: &mut LockedGpuRegisters,
+    gpu: GpuId,
+    default_us: u32,
+    retired_pin: &mut Option<GpuLease>,
+) -> Result<(), i32> {
+    gp106_sec2_exec::stop_sec2(
+        acr,
+        registers,
+        gpu,
+        default_us,
+        Admission::physical_pf().interrupt_managed,
+    )?;
+    // Keep both resource owners if DMA may still be using either of them.
+    acr.wait_flush_idle(registers, default_us)
+        .map_err(gp106_flush::Error::errno)?;
+    let pci = registers.pci_token();
+    if let Some(reservation) = acr.bar2_mut() {
+        gp106_bar2::teardown(reservation, registers, pci, default_us)?;
+        acr.retire_bar2(heap)?;
+    }
+    *retired_pin =
+        unsafe { acr.close_flush(registers, false) }.map_err(gp106_flush::Error::errno)?;
+    Ok(())
 }

@@ -1,6 +1,6 @@
 //! GP106 SEC2 HS run, BAR2 removal and the 580.178.04 acceptance.
 //!
-//! This is the offline owner of `gp106_sec2_run::run`: MC prepare, the three
+//! This is the kernel adapter for `gp106_sec2_run::run`: MC prepare, the three
 //! SEC2 reset phases with the FIFO-derived enable mask, space creation, image
 //! publication through `gp106_sec2_tlb`, VID binding, loader transfer, CPU
 //! start and the halt/completion path. The retirement half runs the walker's
@@ -11,8 +11,6 @@
 //! After a successful run the two 580.178.04 acceptance steps run: the SEC2
 //! mailboxes (`_nv016730rm` / `_nv016938rm`) and both WPR regions
 //! (`_nv016974rm`). Only a full match sets `acr_certified`.
-//!
-//! Nothing here is attached to a real PCI probe or first-open entry.
 use core::ffi::c_void;
 
 use nv_rs_abi::NvStatus;
@@ -33,11 +31,27 @@ use nv_rs_core::{
     },
 };
 
-use nv_rs_core::mmu::gp106_bootstrap::Heap;
+use nv_rs_core::mmu::{
+    gp106_bootstrap::{Allocation, Heap},
+    gp106_sec2::PAGES,
+};
 
-use nv_rs_core::gpu::gp106_early::EarlyHooks;
+use nv_rs_core::gpu::gp106_early::{Audit, EarlyHooks};
 
 use crate::gp106_acr_resources::Prepared;
+
+pub(crate) trait TimedIo: control::Io + tlb::Io {
+    fn audit(&self) -> Audit;
+}
+
+#[cfg(not(test))]
+impl<R: RegisterIo, S: nv_rs_core::gpu::thread_timeout::Services> TimedIo
+    for crate::gp106_wait::Wait<'_, '_, R, S, EarlyHooks>
+{
+    fn audit(&self) -> Audit {
+        self.early_audit()
+    }
+}
 
 /// First BAR2 offset the SEC2 page-table mappings use (same base as the BAR2
 /// owner's own mappings, above the two instance-block mappings).
@@ -51,18 +65,38 @@ const INVALID_STATE: NvStatus = NvStatus(0x40);
 pub(crate) struct Admission {
     /// Falcon+3a6, `bInterruptsManagedByFalcon`, supplied by the owner.
     pub interrupt_managed: bool,
-    /// The owner declares that the sysmem flush page was already prepared and
-    /// programmed by the flush owner. `WprMetadata::flush_present` is the
-    /// normal proof; this flag exists because the offline harness has no DMA
-    /// backend to run `FlushPage::new`, and the adapter contract admits an
-    /// explicit state marker here.
+    /// Standalone SEC2 tests can supply their own flush backing.
+    #[cfg(test)]
     pub flush_page_ready: bool,
     /// The result of `_nv031156rm(gpu, 0, 0)`, the precondition
-    /// `_nv016974rm` runs before it reads either region. The GP106 owner has no
-    /// implementation of that check, so the caller passes the admission it
-    /// already made (or a nonzero status to drive the refusal path) instead of
-    /// this module inventing a hardware read.
+    /// `_nv016974rm` runs before it reads either region.
     pub wpr_check: NvStatus,
+}
+
+impl Admission {
+    /// The first-open guards admit an initialized, attached, physical GPU.
+    /// GP106 GPU+2c8 binds _nv031157rm and SEC2 construction sets +3a6.
+    pub(crate) fn physical_pf() -> Self {
+        use nv_rs_core::gpu::acr_inputs::{gpu_check, GpuCheck};
+        let check = GpuCheck {
+            byte_915: true,
+            ..GpuCheck::default()
+        };
+        Self {
+            interrupt_managed: true,
+            #[cfg(test)]
+            flush_page_ready: false,
+            wpr_check: gpu_check(check).map_or(INVALID_STATE, |(status, _)| status),
+        }
+    }
+
+    fn flush_ready(self, acr: &Prepared) -> bool {
+        #[cfg(test)]
+        if self.flush_page_ready {
+            return true;
+        }
+        acr.flush_programmed()
+    }
 }
 
 /// Everything one run observed, kept for the owner and the tests.
@@ -86,19 +120,24 @@ pub(crate) struct Diagnostics {
     pub recovery_already_set: u32,
 }
 
-/// The retained state of one run. All fields are `Copy`, so the owner can keep
-/// it in its CPU metadata and hand out a working copy per call.
-#[derive(Clone, Copy, Debug)]
+/// The retained state of one run, updated in the owner's CPU metadata.
+#[derive(Debug)]
 pub(crate) struct Run {
     pub state: run::State,
     pub removal: Removal,
     pub bar2_slots: Bar2Slots,
     pub fields: control::ResetFields,
     pub diagnostics: Diagnostics,
+    disabled_for_cleanup: bool,
 }
 impl Run {
     pub(crate) fn needs_stop(&self) -> bool {
-        self.state.resources.running || self.irq_pending()
+        self.needs_disable() || self.irq_pending()
+    }
+
+    fn needs_disable(&self) -> bool {
+        let resources = self.state.resources;
+        !self.disabled_for_cleanup && (resources.running || resources.mapped)
     }
 
     fn irq_pending(&self) -> bool {
@@ -110,6 +149,7 @@ impl Run {
             state: run::State::new(),
             removal: Removal::new(),
             bar2_slots: Bar2Slots::empty(),
+            disabled_for_cleanup: false,
             fields: control::ResetFields {
                 capable: false,
                 flag_3ab: false,
@@ -140,12 +180,11 @@ impl Run {
 ///
 /// It implements every trait the run needs, so the BAR2 removal borrows this
 /// same view instead of a second register path.
-pub(crate) struct Session<'a, R: RegisterIo> {
-    acr: &'a mut Prepared,
+pub(crate) struct Session<'a, R: TimedIo> {
+    plan: &'a bar2_setup::Plan,
+    pages: &'a mut [Option<Allocation>; PAGES],
     heap: &'a mut Heap,
     registers: &'a mut R,
-    hooks: &'a mut EarlyHooks,
-    gpu: GpuId,
     pci: *mut c_void,
     default_us: u32,
     bar2_deadline_ns: u64,
@@ -155,14 +194,13 @@ pub(crate) struct Session<'a, R: RegisterIo> {
     pre_flush: Option<NvStatus>,
     bar2: Binding,
 }
-impl<'a, R: RegisterIo> Session<'a, R> {
+impl<'a, R: TimedIo> Session<'a, R> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        acr: &'a mut Prepared,
+        plan: &'a bar2_setup::Plan,
+        pages: &'a mut [Option<Allocation>; PAGES],
         heap: &'a mut Heap,
         registers: &'a mut R,
-        hooks: &'a mut EarlyHooks,
-        gpu: GpuId,
         pci: *mut c_void,
         default_us: u32,
         mapping: Mapping,
@@ -171,11 +209,10 @@ impl<'a, R: RegisterIo> Session<'a, R> {
         bar2: Binding,
     ) -> Self {
         Self {
-            acr,
+            plan,
+            pages,
             heap,
             registers,
-            hooks,
-            gpu,
             pci,
             default_us,
             bar2_deadline_ns: 0,
@@ -200,17 +237,8 @@ impl<'a, R: RegisterIo> Session<'a, R> {
             .monotonic_ns()
             .saturating_add(u64::from(self.default_us) * 1000)
     }
-    fn check_deadline(&mut self, deadline_ns: u64, line: u32) -> Result<NvStatus, NvStatus> {
-        if crate::clock::LinuxClock.monotonic_ns() < deadline_ns {
-            return Ok(NvStatus::OK);
-        }
-        // _nv059505rm's expiry path: the journal record first (discarded when
-        // OBJJSNV is absent), then the 0x65 the caller keeps.
-        self.hooks.journal_timeout(Some(self.gpu), line)?;
-        Ok(control::TIMEOUT)
-    }
 }
-impl<R: RegisterIo> RegisterIo for Session<'_, R> {
+impl<R: TimedIo> RegisterIo for Session<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.registers.read32(offset)
     }
@@ -218,41 +246,34 @@ impl<R: RegisterIo> RegisterIo for Session<'_, R> {
         self.registers.write32(offset, value)
     }
 }
-impl<R: RegisterIo> control::Io for Session<'_, R> {
-    type Timer = u64;
+impl<R: TimedIo> control::Io for Session<'_, R> {
+    type Timer = <R as control::Io>::Timer;
     fn timeout_start(&mut self) -> Result<Self::Timer, NvStatus> {
-        Ok(self.start_deadline())
+        control::Io::timeout_start(self.registers)
     }
     fn timeout_check(&mut self, timer: &mut Self::Timer, line: u32) -> Result<NvStatus, NvStatus> {
-        self.check_deadline(*timer, line)
+        control::Io::timeout_check(self.registers, timer, line)
     }
     fn delay_us(&mut self, us: u32) -> Result<(), NvStatus> {
-        let status = crate::scheduling::LinuxScheduling.delay_us(us)?;
-        if status == NvStatus::OK {
-            Ok(())
-        } else {
-            Err(status)
-        }
+        self.registers.delay_us(us)
     }
 }
-impl<R: RegisterIo> tlb::Io for Session<'_, R> {
-    type Timer = u64;
-    fn timeout_start(&mut self, _flags: u32) -> Result<Self::Timer, NvStatus> {
-        Ok(self.start_deadline())
+impl<R: TimedIo> tlb::Io for Session<'_, R> {
+    type Timer = <R as tlb::Io>::Timer;
+    fn timeout_start(&mut self, flags: u32) -> Result<Self::Timer, NvStatus> {
+        tlb::Io::timeout_start(self.registers, flags)
     }
     fn timeout_check(&mut self, timer: &mut Self::Timer, line: u32) -> Result<NvStatus, NvStatus> {
-        self.check_deadline(*timer, line)
+        tlb::Io::timeout_check(self.registers, timer, line)
     }
     fn reset_thread_timeout(&mut self) -> Result<NvStatus, NvStatus> {
-        Ok(NvStatus::OK)
+        self.registers.reset_thread_timeout()
     }
     fn flush_timeout_diagnostic(&mut self) -> Result<(), NvStatus> {
-        let gpu = self.gpu;
-        let registers = &mut *self.registers;
-        self.hooks.flush_timeout_diagnostic(registers, gpu)
+        self.registers.flush_timeout_diagnostic()
     }
 }
-impl<R: RegisterIo> bar2_setup::Io for Session<'_, R> {
+impl<R: TimedIo> bar2_setup::Io for Session<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.registers.read32(offset)
     }
@@ -290,7 +311,7 @@ impl<R: RegisterIo> bar2_setup::Io for Session<'_, R> {
 
 /// BAR2 removal and invalidate of the image mapping. Persists both walker step
 /// progress and live BAR2 slot mappings across failure or the later `unpin`.
-fn bar2_unmap<R: RegisterIo>(
+fn bar2_unmap<R: TimedIo>(
     session: &mut Session<'_, R>,
     plan: &bar2_setup::Plan,
     removal: &mut Removal,
@@ -319,7 +340,7 @@ fn bar2_unmap<R: RegisterIo>(
     Ok(())
 }
 
-impl<R: RegisterIo> run::Services for Session<'_, R> {
+impl<R: TimedIo> run::Services for Session<'_, R> {
     fn create_space(&mut self) -> Result<NvStatus, NvStatus> {
         // The owner checked that the prepared mapping and all six backings
         // exist before entering the run; nothing is allocated here.
@@ -337,24 +358,24 @@ impl<R: RegisterIo> run::Services for Session<'_, R> {
         }
     }
 }
-impl<R: RegisterIo> control::Retire for Session<'_, R> {
+impl<R: TimedIo> control::Retire for Session<'_, R> {
     fn unmap_image(&mut self) -> Result<(), NvStatus> {
-        let plan = self.plan()?;
+        let plan = self.plan;
         let mut removal = self.removal;
         let mut slots = self.bar2_slots;
-        let outcome = bar2_unmap(self, &plan, &mut removal, &mut slots, true);
+        let outcome = bar2_unmap(self, plan, &mut removal, &mut slots, true);
         self.removal = removal;
         self.bar2_slots = slots;
         outcome
     }
     fn unpin_space(&mut self) -> Result<(), NvStatus> {
-        let plan = self.plan()?;
+        let plan = self.plan;
         let mut removal = self.removal;
         let mut slots = self.bar2_slots;
         let outcome = {
             let binding = self.bar2;
             let mut tables =
-                Bar2Tables::with_slots(self, &plan, self.mapping, binding, MAPPING_BASE, slots)
+                Bar2Tables::with_slots(self, plan, self.mapping, binding, MAPPING_BASE, slots)
                     .map_err(|_| INVALID_STATE)?;
             tables.set_fifo_root_policy(FifoRootPolicy::NoFifoConstructed);
             let outcome = removal.unpin(&mut tables);
@@ -375,26 +396,19 @@ impl<R: RegisterIo> control::Retire for Session<'_, R> {
     }
 }
 
-impl<R: RegisterIo> Session<'_, R> {
-    /// The BAR2 plan by value: copying it out lets the tables borrow this
-    /// session as their device view.
-    fn plan(&self) -> Result<bar2_setup::Plan, NvStatus> {
-        self.acr.bar2_plan().ok_or(INVALID_STATE)
-    }
+impl<R: TimedIo> Session<'_, R> {
     /// Give the SEC2 backings of `range` back to the owner's heap. A failed
     /// release keeps the token, so the owner can retry instead of leaking it.
     fn release_pages(&mut self, range: core::ops::Range<usize>) -> Result<(), NvStatus> {
-        let (acr, heap) = (&mut *self.acr, &mut *self.heap);
-        let metadata = acr.metadata_mut();
-        let pages = metadata
-            .sec2_pages
+        let pages = self
+            .pages
             .get_mut(range)
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         for slot in pages.iter_mut().rev() {
             let Some(allocation) = slot.take() else {
                 continue;
             };
-            if let Err((_, allocation)) = heap.release(allocation) {
+            if let Err((_, allocation)) = self.heap.release(allocation) {
                 *slot = Some(allocation);
                 return Err(INVALID_STATE);
             }
@@ -426,7 +440,7 @@ impl<R: RegisterIo> acr_wpr_region::Services for RegionView<'_, R> {
     }
 }
 
-const fn status_errno(status: NvStatus) -> i32 {
+pub(crate) const fn status_errno(status: NvStatus) -> i32 {
     match status.0 {
         0 => 0,
         0x65 => -110,
@@ -454,17 +468,45 @@ pub(crate) fn execute<R: RegisterIo>(
     default_us: u32,
     admission: Admission,
 ) -> Result<(), i32> {
-    let mut run = acr.run_state().copied().unwrap_or_else(Run::new);
-    let resume = run.state.submitted;
-    if resume
-        && !(run.state.resources.running || (run.state.completion.is_some() && run.irq_pending()))
+    let mut hooks = EarlyHooks::default();
+    let mut timed = StopIo {
+        registers,
+        hooks: &mut hooks,
+        gpu,
+        default_us,
+    };
+    execute_timed(acr, heap, &mut timed, pci, default_us, admission)
+}
+
+#[inline(never)]
+pub(crate) fn execute_timed<R: TimedIo>(
+    acr: &mut Prepared,
+    heap: &mut Heap,
+    registers: &mut R,
+    pci: *mut c_void,
+    default_us: u32,
+    admission: Admission,
+) -> Result<(), i32> {
+    if !admission.flush_ready(acr)
+        || acr.bar2_state() != Some(nv_rs_core::mmu::gp106_bar2_tables::State::Bound)
     {
         return Err(-16);
     }
+    let resume = match acr.run_state() {
+        Some(run) if run.state.submitted => {
+            if !run.state.resources.running
+                && !(run.state.completion.is_some() && run.irq_pending())
+            {
+                return Err(-16);
+            }
+            true
+        }
+        _ => false,
+    };
     // Preconditions: no MMIO before all of them hold.
-    let (engine_mask, mapping, descriptor, expect) = {
-        let metadata = acr.metadata_mut();
-        if !metadata.uploaded || !(metadata.flush_present || admission.flush_page_ready) {
+    let (engine_mask, mapping, expect) = {
+        let metadata = acr.cpu.wpr_meta();
+        if !metadata.uploaded {
             return Err(-16);
         }
         if !resume && !metadata.sec2_pages.iter().all(Option::is_some) {
@@ -478,11 +520,8 @@ pub(crate) fn execute<R: RegisterIo>(
             allocation_bytes: metadata.request.allocation_bytes,
             write_mask: metadata.request.attributes[1],
         };
-        (engine.enable_mask, mapping, metadata.dma_descriptor, expect)
+        (engine.enable_mask, mapping, expect)
     };
-    if acr.bar2_state() != Some(nv_rs_core::mmu::gp106_bar2_tables::State::Bound) {
-        return Err(-16);
-    }
     let launch = if resume {
         None
     } else {
@@ -505,65 +544,64 @@ pub(crate) fn execute<R: RegisterIo>(
         Some((loader, inputs))
     };
 
-    let mut hooks = EarlyHooks::default();
+    let metadata = acr.metadata_mut();
+    metadata.acr_certified = false;
+    if !metadata.run_present {
+        metadata.run.write(Run::new());
+        metadata.run_present = true;
+    }
+    let run = unsafe { metadata.run.assume_init_mut() };
+    let plan = unsafe { metadata.bar2.assume_init_ref() }.plan();
     run.diagnostics.ran = true;
-    let mut state = run.state;
-    let mut fields = run.fields;
-    let mut removal = run.removal;
-    let mut bar2_slots = run.bar2_slots;
     let outcome = {
         let mut session = Session::new(
-            acr,
+            plan,
+            &mut metadata.sec2_pages,
             heap,
             registers,
-            &mut hooks,
-            gpu,
             pci,
             default_us,
             mapping,
-            removal,
-            bar2_slots,
+            run.removal,
+            run.bar2_slots,
             Binding::Bound,
         );
         let outcome = if let Some((loader, inputs)) = launch {
             run::run(
                 &mut session,
-                &mut state,
-                &mut fields,
+                &mut run.state,
+                &mut run.fields,
                 inputs,
                 &mapping,
-                &descriptor,
+                &metadata.dma_descriptor,
                 &loader,
             )
         } else {
-            state.finish(&mut session)
+            run.state.finish(&mut session)
         };
-        removal = session.take_removal();
-        bar2_slots = session.take_bar2_slots();
+        run.removal = session.take_removal();
+        run.bar2_slots = session.take_bar2_slots();
         if !resume {
             run.diagnostics.pre_flush = session.pre_flush();
         }
         outcome
     };
-    run.state = state;
-    run.fields = fields;
-    run.removal = removal;
-    run.bar2_slots = bar2_slots;
-    run.diagnostics.reset = state.reset;
-    run.diagnostics.binding = state.binding;
-    run.diagnostics.completion = state.completion;
+    run.diagnostics.reset = run.state.reset;
+    run.diagnostics.binding = run.state.binding;
+    run.diagnostics.completion = run.state.completion;
+    let audit = registers.audit();
     run.diagnostics.journal_absent = run
         .diagnostics
         .journal_absent
-        .saturating_add(hooks.audit.journal_absent);
+        .saturating_add(audit.journal_absent);
     run.diagnostics.recovery_requested = run
         .diagnostics
         .recovery_requested
-        .saturating_add(hooks.audit.recovery_requested);
+        .saturating_add(audit.recovery_requested);
     run.diagnostics.recovery_already_set = run
         .diagnostics
         .recovery_already_set
-        .saturating_add(hooks.audit.recovery_already_set);
+        .saturating_add(audit.recovery_already_set);
 
     let executed = match outcome {
         Ok(status) => status,
@@ -573,16 +611,10 @@ pub(crate) fn execute<R: RegisterIo>(
         Err(run::Error::EnableMask) => NvStatus::INVALID_ARGUMENT,
         Err(run::Error::Loader(_)) => {
             run.diagnostics.run = Some(NvStatus(0x56));
-            store_run(acr, run, false);
             return Err(-5);
         }
     };
     run.diagnostics.run = Some(executed);
-    // Persist the submitted state and retirement progress immediately before
-    // any acceptance register reads, so a transport error below can never
-    // leave `run_present == false` after SEC2 pages have been freed.
-    store_run(acr, run, false);
-
     if executed != NvStatus::OK {
         return Err(status_errno(executed));
     }
@@ -591,7 +623,6 @@ pub(crate) fn execute<R: RegisterIo>(
     let (mailbox_status, mailbox) = gp106_acr_verify::check_mailbox(registers).map_err(|_| -5)?;
     run.diagnostics.mailbox_status = Some(mailbox_status);
     run.diagnostics.mailbox = Some(mailbox);
-    store_run(acr, run, false);
     if mailbox_status != NvStatus::OK {
         return Err(status_errno(mailbox_status));
     }
@@ -602,7 +633,7 @@ pub(crate) fn execute<R: RegisterIo>(
     let wpr_status = gp106_acr_verify::check_regions(&mut view, expect).map_err(|_| -5)?;
     run.diagnostics.wpr_status = Some(wpr_status);
     let certified = wpr_status == NvStatus::OK;
-    store_run(acr, run, certified);
+    metadata.acr_certified = certified;
     if certified {
         Ok(())
     } else {
@@ -648,6 +679,28 @@ impl<R: RegisterIo> control::Io for StopIo<'_, R> {
     }
 }
 
+impl<R: RegisterIo> TimedIo for StopIo<'_, R> {
+    fn audit(&self) -> Audit {
+        self.hooks.audit
+    }
+}
+impl<R: RegisterIo> tlb::Io for StopIo<'_, R> {
+    type Timer = u64;
+    fn timeout_start(&mut self, _flags: u32) -> Result<Self::Timer, NvStatus> {
+        control::Io::timeout_start(self)
+    }
+    fn timeout_check(&mut self, timer: &mut Self::Timer, line: u32) -> Result<NvStatus, NvStatus> {
+        control::Io::timeout_check(self, timer, line)
+    }
+    fn reset_thread_timeout(&mut self) -> Result<NvStatus, NvStatus> {
+        Ok(NvStatus::OK)
+    }
+    fn flush_timeout_diagnostic(&mut self) -> Result<(), NvStatus> {
+        self.hooks
+            .flush_timeout_diagnostic(self.registers, self.gpu)
+    }
+}
+
 /// Explicit recovery after a halt timeout: run the disable phase of
 /// `_nv028467rm(gpu, falcon, 0)` so SEC2 is confirmed stopped before the owner
 /// tears down BAR2 or deactivates the slot.
@@ -659,9 +712,11 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
     default_us: u32,
     interrupt_managed: bool,
 ) -> Result<(), i32> {
-    let Some(mut run) = acr.run_state().copied() else {
+    let metadata = acr.metadata_mut();
+    if !metadata.run_present {
         return Ok(());
-    };
+    }
+    let run = unsafe { metadata.run.assume_init_mut() };
     if !run.needs_stop() {
         return Ok(());
     }
@@ -673,8 +728,8 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
         default_us,
     };
     let outcome = (|| {
-        if run.state.resources.running {
-            let engine_mask = acr.cpu.wpr_meta().sec2_engine.ok_or(-22)?.enable_mask;
+        if run.needs_disable() {
+            let engine_mask = metadata.sec2_engine.ok_or(-22)?.enable_mask;
             let boot0 = io.read32(0).map_err(|_| -5)?;
             let inputs = control::ResetInputs {
                 enable_mask: engine_mask,
@@ -692,7 +747,11 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
             {
                 return Err(status_errno(scrub));
             }
+            if io.read32(0x200).map_err(|_| -5)? & engine_mask != 0 {
+                return Err(-5);
+            }
             run.state.resources.running = false;
+            run.disabled_for_cleanup = true;
         }
         run.state.restore_irq(&mut io).map_err(|error| match error {
             run::Error::Service(status) => status_errno(status),
@@ -703,13 +762,6 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
         .diagnostics
         .journal_absent
         .saturating_add(hooks.audit.journal_absent);
-    store_run(acr, run, false);
+    metadata.acr_certified = false;
     outcome
-}
-
-fn store_run(acr: &mut Prepared, run: Run, certified: bool) {
-    let metadata = acr.metadata_mut();
-    metadata.run.write(run);
-    metadata.run_present = true;
-    metadata.acr_certified = certified;
 }

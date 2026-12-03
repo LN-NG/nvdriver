@@ -42,13 +42,17 @@ pub(crate) struct WprMetadata {
     flush: core::mem::MaybeUninit<crate::gp106_flush::FlushPage>,
     pub(crate) flush_present: bool,
     // Zeroed storage is valid here too: absent means the slot is never read.
-    bar2: core::mem::MaybeUninit<Reservation>,
-    bar2_present: bool,
+    pub(crate) bar2: core::mem::MaybeUninit<Reservation>,
+    pub(crate) bar2_present: bool,
     // The retained SEC2 HS run state, its removal progress and the acceptance
     // diagnostics. Only read when `run_present` says it was written.
     pub(crate) run: core::mem::MaybeUninit<crate::gp106_sec2_exec::Run>,
     pub(crate) run_present: bool,
     pub(crate) acr_certified: bool,
+    /// The first-open result persists while cleanup is pending or SEC2 has
+    /// already been submitted.
+    pub(crate) runtime_error: i32,
+    pub(crate) runtime_cleanup: bool,
 }
 impl CpuImage {
     /// Borrow only tag 0x12's transfer length from the retained decoded code
@@ -161,8 +165,13 @@ impl Prepared {
         if metadata.bar2_present {
             return Err(-16);
         }
-        let reservation = Reservation::allocate(heap, inputs).map_err(|_| -12)?;
-        metadata.bar2.write(reservation);
+        Reservation::allocate_into(heap, inputs, &mut metadata.bar2).map_err(|error| {
+            if error == nv_rs_abi::NvStatus::INSUFFICIENT_RESOURCES {
+                -12
+            } else {
+                -22
+            }
+        })?;
         metadata.bar2_present = true;
         Ok(())
     }
@@ -248,6 +257,23 @@ impl Prepared {
         }
         unsafe { metadata.flush.assume_init_mut().program(guard) }
     }
+    pub(crate) fn flush_programmed(&self) -> bool {
+        let metadata = self.cpu.wpr_meta();
+        metadata.flush_present && unsafe { metadata.flush.assume_init_ref() }.programmed()
+    }
+
+    pub(crate) fn wait_flush_idle(
+        &mut self,
+        guard: &mut crate::gpu::LockedGpuRegisters,
+        default_us: u32,
+    ) -> Result<(), crate::gp106_flush::Error> {
+        let metadata = self.metadata_mut();
+        if metadata.flush_present {
+            unsafe { metadata.flush.assume_init_ref() }.wait_idle(guard, default_us)?;
+        }
+        Ok(())
+    }
+
     /// # Safety
     /// All framebuffer flushes using this owner have completed. Caller holds
     /// the same GPU operation guard and excludes other producers until restored.
@@ -255,6 +281,16 @@ impl Prepared {
     pub(crate) unsafe fn retire_flush(
         &mut self,
         guard: &mut crate::gpu::LockedGpuRegisters,
+    ) -> Result<Option<crate::gpu::GpuLease>, crate::gp106_flush::Error> {
+        unsafe { self.close_flush(guard, true) }
+    }
+
+    /// # Safety
+    /// The runtime transaction has stopped SEC2 and all flushes have completed.
+    pub(crate) unsafe fn close_flush(
+        &mut self,
+        guard: &mut crate::gpu::LockedGpuRegisters,
+        restore_saved: bool,
     ) -> Result<Option<crate::gpu::GpuLease>, crate::gp106_flush::Error> {
         let metadata = self.metadata_mut();
         if !metadata.flush_present {
@@ -264,7 +300,7 @@ impl Prepared {
             metadata
                 .flush
                 .assume_init_mut()
-                .close_after_quiescence(guard)?
+                .close(guard, restore_saved)?
         };
         unsafe { metadata.flush.assume_init_drop() };
         metadata.flush_present = false;

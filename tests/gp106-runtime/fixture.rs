@@ -5,6 +5,7 @@ use nv_rs_core::mmu::{pramin::Registers, vram};
 #[path = "../../src/nvidia/kernel/dma.rs"]
 #[allow(dead_code)]
 mod dma;
+mod execution;
 #[path = "../../src/nvidia/kernel/firmware_pack.rs"]
 #[allow(dead_code)]
 mod firmware_pack;
@@ -74,6 +75,10 @@ static BAR2: Mutex<Bar2World> = Mutex::new(Bar2World {
     events: Vec::new(),
     fail_on_register: None,
 });
+static PRIMARY_PCI: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+fn primary_pci() -> usize {
+    PRIMARY_PCI.load(std::sync::atomic::Ordering::Relaxed)
+}
 impl Bar2World {
     fn reset() {
         let mut world = BAR2.lock().unwrap();
@@ -91,7 +96,10 @@ impl Bar2World {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32 {
-    assert_eq!(pci as usize, 1);
+    assert_eq!(pci as usize, primary_pci());
+    if let Some(errno) = with_run_bus(|bus| bus.fail_bar2_map).flatten() {
+        return errno;
+    }
     let mut world = BAR2.lock().unwrap();
     if world.mapped || bytes == 0 || bytes & 0xfff != 0 {
         return -16;
@@ -103,7 +111,7 @@ unsafe extern "C" fn nv_rs_pci_bar2_map(pci: *mut c_void, bytes: u64) -> i32 {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar2_unmap(pci: *mut c_void) {
-    assert_eq!(pci as usize, 1);
+    assert_eq!(pci as usize, primary_pci());
     let mut world = BAR2.lock().unwrap();
     if world.mapped {
         world.mapped = false;
@@ -113,7 +121,7 @@ unsafe extern "C" fn nv_rs_pci_bar2_unmap(pci: *mut c_void) {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32 {
-    assert_eq!(pci as usize, 1);
+    assert_eq!(pci as usize, primary_pci());
     let world = BAR2.lock().unwrap();
     if !world.mapped || offset & 3 != 0 || offset + 4 > world.mapped_bytes {
         return -5;
@@ -125,7 +133,7 @@ unsafe extern "C" fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value:
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32 {
-    assert_eq!(pci as usize, 1);
+    assert_eq!(pci as usize, primary_pci());
     let mut world = BAR2.lock().unwrap();
     if !world.mapped || offset & 3 != 0 || offset + 4 > world.mapped_bytes {
         return -5;
@@ -134,8 +142,7 @@ unsafe extern "C" fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value
     0
 }
 
-// Only CPU storage, firmware-loader, and RM API node lock boundaries are
-// provided below. Unexpected DMA calls still abort via unexpected.o.
+// CPU storage, firmware-loader, and RM API node lock boundaries.
 use std::{
     alloc::{alloc_zeroed, dealloc, Layout},
     collections::{BTreeMap, BTreeSet},
@@ -195,7 +202,9 @@ unsafe extern "C" fn nv_rs_rmapi_node_unlock() {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32 {
     let raw = pci as usize;
-    if raw == 0 {
+    if raw == primary_pci() {
+        0
+    } else if raw == 0 {
         u32::MAX
     } else {
         (raw - 1) as u32
@@ -378,7 +387,7 @@ mod gpu {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32) {
-    assert_eq!(pci as usize, 1);
+    assert_eq!(pci as usize, primary_pci());
     assert_eq!(code, 0x4c47_000b);
     NOTES.lock().unwrap().push((code, value));
 }
@@ -462,25 +471,14 @@ fn cpu_image() -> gp106_acr_resources::CpuImage {
 }
 
 fn firmware_loader_lifecycle() {
-    let mut bytes = vec![0; 113];
-    bytes[..8].copy_from_slice(b"NVRSFW01");
-    for (offset, value) in [
-        (8, 1u32),
-        (12, 1),
-        (48, 0x114fcb0),
-        (60, 1),
-        (64, 1),
-        (72, 112),
-    ] {
-        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-    FIRMWARE.lock().unwrap().0 = bytes;
+    let bytes = std::fs::read("target/firmware/nvidia-rs/580.178.04/gp106-acr.fw").unwrap();
+    FIRMWARE.lock().unwrap().0 = bytes.clone();
     FIRMWARE.lock().unwrap().1 = 0;
     let before_releases = FIRMWARE.lock().unwrap().3;
     {
         let pack =
             unsafe { firmware_pack::LoadedPack::request_gp106_acr(1usize as *mut c_void) }.unwrap();
-        assert_eq!(pack.pack().unwrap().len(), 1);
+        assert_eq!(pack.pack().unwrap().len(), 14);
     }
     assert_eq!(FIRMWARE.lock().unwrap().3, before_releases + 1);
     FIRMWARE.lock().unwrap().0[0] = 0;
@@ -489,12 +487,27 @@ fn firmware_loader_lifecycle() {
         Err(firmware_pack::Error::Format(_))
     ));
     assert_eq!(FIRMWARE.lock().unwrap().3, before_releases + 2);
+    FIRMWARE.lock().unwrap().0 = bytes[..bytes.len() - 1].to_vec();
+    assert!(matches!(
+        unsafe { firmware_pack::LoadedPack::request_gp106_acr(1usize as *mut c_void) },
+        Err(firmware_pack::Error::Format(_))
+    ));
+    FIRMWARE.lock().unwrap().0 = bytes;
+    // Structurally valid pack with the SEC2 loader header's selector changed.
+    FIRMWARE.lock().unwrap().0[48 + 64 * 7 + 8] = 0x13;
+    assert!(matches!(
+        unsafe { firmware_pack::LoadedPack::request_gp106_acr(1usize as *mut c_void) },
+        Err(firmware_pack::Error::Format(
+            nv_rs_core::gpu::firmware_pack::Error::Gp106Descriptor(0x1153d78)
+        ))
+    ));
+    assert_eq!(FIRMWARE.lock().unwrap().3, before_releases + 4);
     FIRMWARE.lock().unwrap().1 = -2;
     assert!(matches!(
         unsafe { firmware_pack::LoadedPack::request_gp106_acr(1usize as *mut c_void) },
         Err(firmware_pack::Error::Request(-2))
     ));
-    assert_eq!(FIRMWARE.lock().unwrap().3, before_releases + 2);
+    assert_eq!(FIRMWARE.lock().unwrap().3, before_releases + 4);
 }
 
 struct Card {
@@ -1367,7 +1380,10 @@ fn gp106_bar2_partial_activate_failure_still_unbinds_on_teardown() {
 pub struct RunBus {
     pub regs: std::collections::BTreeMap<u32, u32>,
     pub writes: Vec<(u32, u32)>,
+    pub reads: Vec<u32>,
     pub flush_busy: u32,
+    pub flush_lodged: bool,
+    pub fail_stop: bool,
     pub halt_ok: bool,
     pub mailboxes: (u32, u32),
     pub region_data: [u32; 6],
@@ -1376,6 +1392,7 @@ pub struct RunBus {
     pub reads_100: u32,
     pub fail_read_at: Option<u32>,
     pub fail_write_at: Option<(u32, u32)>,
+    pub fail_bar2_map: Option<i32>,
     pub fail_bar2_invalidate: Option<usize>,
     pub bar2_invalidates: usize,
 }
@@ -1387,7 +1404,10 @@ impl RunBus {
         regs.insert(0, 0x1360_00a1); // PMC_BOOT_0
         regs.insert(0x80, 0x70);
         regs.insert(0x2004, 1);
-        regs.insert(0x2390, 1 << 14);
+        regs.insert(0x2390, 1 << 14 | 1);
+        regs.insert(0x22700, 0x8000_002d);
+        regs.insert(0x22704, 0x8000_0037);
+        regs.insert(0x22708, 0x1c3e);
         regs.insert(0x87004, SAVED_IRQ);
         regs.insert(0x87008, 8); // bind request pending
         regs.insert(0x870dc, 0x5000); // bind state 5
@@ -1396,7 +1416,10 @@ impl RunBus {
         Self {
             regs,
             writes: Vec::new(),
+            reads: Vec::new(),
             flush_busy: 0,
+            flush_lodged: false,
+            fail_stop: false,
             halt_ok: true,
             mailboxes: (0, 0),
             region_data: [0; 6],
@@ -1405,6 +1428,7 @@ impl RunBus {
             reads_100: 0,
             fail_read_at: None,
             fail_write_at: None,
+            fail_bar2_map: None,
             fail_bar2_invalidate: None,
             bar2_invalidates: 0,
         }
@@ -1415,6 +1439,9 @@ impl RunBus {
 }
 impl RegisterIo for RunBus {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if matches!(offset, 0x87040 | 0x87044 | 0x100cd4 | 0x70000) {
+            self.reads.push(offset);
+        }
         if self.fail_read_at == Some(offset) {
             return Err(NvStatus(0x43));
         }
@@ -1448,6 +1475,9 @@ impl RegisterIo for RunBus {
         if self.fail_write_at == Some((offset, value)) {
             return Err(NvStatus(0x43));
         }
+        if offset == 0x200 && self.fail_stop && self.get(0x87100) == 2 {
+            return Err(NvStatus(0x43));
+        }
         if (offset, value) == (0x100cbc, 0x80000005) {
             self.bar2_invalidates += 1;
             if self.fail_bar2_invalidate == Some(self.bar2_invalidates) {
@@ -1456,6 +1486,9 @@ impl RegisterIo for RunBus {
         }
         match offset {
             0x10_0cd4 => self.index = value & 0xf,
+            0x100cbc if value == 0x8000_0081 && self.flush_lodged => {
+                self.flush_busy = u32::MAX;
+            }
             0x87058 => {
                 // The bind request completed: the finish wait now sees "done".
                 self.regs.insert(0x870dc, 0);

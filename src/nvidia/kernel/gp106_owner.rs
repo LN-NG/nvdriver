@@ -662,9 +662,30 @@ pub(crate) unsafe fn clear_bar2(
     }
 }
 
-/// Runs the GP106 SEC2 HS image, retires it through the bound BAR2 space and
-/// certifies the 580.178.04 mailbox and WPR acceptance. Takes the register
-/// lease after the node lock; nothing here is reachable from a real probe.
+/// Borrow the prepared ACR resources and their heap under the node lock.
+/// The callback may take the GPU operation lock. It must not reenter the pool.
+/// # Safety
+/// The caller owns the PCI lease and holds neither lock.
+#[inline(never)]
+pub(crate) unsafe fn with_acr_heap<R>(
+    pci: *mut c_void,
+    use_owner: impl FnOnce(&mut Prepared, &mut Heap) -> R,
+) -> Result<R, i32> {
+    unsafe {
+        let _guard = NodeLockGuard::acquire();
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        let slot = pool_mut()
+            .slots
+            .iter_mut()
+            .find(|s| s.memory_ready && s.gpu_id == gpu_id && s.pci == pci)
+            .ok_or(-19)?;
+        let acr = slot.acr.as_mut().ok_or(-19)?;
+        Ok(use_owner(acr, &mut slot.memory))
+    }
+}
+
+/// Runs the GP106 SEC2 HS image for a caller that already set up BAR2 and
+/// the flush page. Takes the register lease after the node lock.
 /// # Safety
 /// Caller must not hold `nv_rs_rmapi_node_lock` or `lease.lock_register_io()`.
 #[inline(never)]

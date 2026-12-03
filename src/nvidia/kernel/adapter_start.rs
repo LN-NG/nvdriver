@@ -2925,7 +2925,7 @@ fn boot_gp106_runtime(lease: &GpuLease, level: u32) -> Result<(), i32> {
         .ok_or(-95)?;
         let _api = unsafe { ApiGuard::acquire() };
         let mut guard = unsafe { lease.lock_register_io() }?;
-        unsafe {
+        let wait = unsafe {
             device_software::prepare(lease, &mut guard).map_err(|error| error.kernel)?;
             configure_timeout_with(lease, &mut guard, |owner, view| {
                 if !core::ptr::eq(owner, current.registry()) {
@@ -2933,10 +2933,21 @@ fn boot_gp106_runtime(lease: &GpuLease, level: u32) -> Result<(), i32> {
                 }
                 initialize_timeout(view, &mut current, &mut services)
             })?;
+            device_software::with(lease, &mut guard, |mut view| view.gp106_wait_inputs())
         }
+        .map_err(|error| error.kernel)?
+        .map_err(|_| -95)?;
         drop(guard);
         crate::gp106_bringup::prepare(lease)?;
-        if level >= 2 {
+        if level >= 3 {
+            crate::gp106_bringup::boot_with_wait(
+                lease,
+                wait,
+                registry,
+                &mut current,
+                &mut services,
+            )?;
+        } else if level == 2 {
             crate::gp106_bringup::upload(lease)?;
         }
         Ok(())

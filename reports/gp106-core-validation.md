@@ -69,6 +69,52 @@ leave the DMA-index interrupt mask cleared. A Rust provider error after the
 mask has been saved triggers restoration. The runner's teardown retry
 resumes from the retained resource state and restores the mask after the retry.
 
+## GP106 ACR first-open
+
+Generate the GP106 pack from a local 580.178.04 object.
+
+```sh
+python3 tools/extract_gv100_firmware.py --family gp106-acr \
+    --rm-object target/reference-580.178.04/kernel/nvidia/nv-kernel.o_binary
+```
+
+The extractor writes `target/firmware/nvidia-rs/580.178.04/gp106-acr.fw`.
+The kernel requests `nvidia-rs/580.178.04/gp106-acr.fw` from the Linux firmware
+loader. The pack contains 14 records for the HS image, SEC2 bootstrap loader,
+and PMU and SEC2 LS images. The loader checks the source and record metadata
+before allocation. Falcon hardware authenticates the firmware payload.
+
+The runtime uploads the prepared WPR, HS image and SEC2 page tables through
+PRAMIN, programs the system-memory flush page and commits the GP106 BAR2
+aperture. SEC2 publishes the image mapping, binds the VID instance, loads the
+bootstrap, starts the CPU and waits for halt. Acceptance requires
+`MAILBOX0 == 0`, matching region 1 bounds and write mask, and an empty
+region 2. The GP106 first-open uses the configured RM thread timeout owner.
+
+First-open returns the original stage error if cleanup also fails. The owner
+keeps resources reachable by hardware until SEC2 has stopped and framebuffer
+flushes have drained. It tears down BAR2, clears the temporary flush address
+and releases the DMA backing. A later attempt can finish pending cleanup.
+Once SEC2 has been submitted, the owner records its result and prevents
+resubmission. Successful certification is published after cleanup.
+
+`sh tools/gp106/test_runtime.sh` exercises the complete transaction with
+modeled registers and the Linux DMA bridge fixture. The scope is an already
+posted physical function admitted by the existing VRAM probe. NVDEC VPR
+scrubbing and on-device execution are outside this validation.
+
+| Step 1 offline validation | Result |
+| --- | --- |
+| Cargo fmt, Rustfmt on touched files, Clippy with warnings denied | Passed |
+| Cargo workspace tests | 1,337 passed, 150 opt-in tests ignored |
+| GP106 runtime and flush fixtures | 18 and 5 tests passed |
+| Timeout runtime and device software fixtures | 14 tests each, including two additional timeout compile-fail checks |
+| PCI bridge | 235 C fixture checks and 1 Rust test passed |
+| 580.178.04 original-instruction replay [E] | GP106 ACR pack and loader, BAR2, SEC2 runner, SEC2 inputs, TLB and WPR reader passed |
+| Module build and checker | 18/18 checks with IBT enforced, 304 resolved code targets, `largest_stack` 1,016 bytes |
+| Rust kernel object relocations | Zero GOT, `memcpy`, `memset` or `memmove` |
+| Kernel module gate fixtures | 12 tests, 28 cases passed with IBT enforced |
+
 ## Evidence boundary
 
 GP106 core tests exercise modeled services. The generic QEMU EDU tests exercise

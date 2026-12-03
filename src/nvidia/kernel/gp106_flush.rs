@@ -22,6 +22,20 @@ pub(crate) enum Error {
     Foreign,
     State,
     Address,
+    Timeout,
+}
+
+impl Error {
+    pub(crate) fn errno(self) -> i32 {
+        match self {
+            Self::Gpu(errno) | Self::Dma(BackendError(errno)) => errno,
+            Self::Register(_) => -5,
+            Self::Foreign => -19,
+            Self::State => -16,
+            Self::Address => -34,
+            Self::Timeout => -110,
+        }
+    }
 }
 
 /// The GPU/module pin and DMA allocation survive accidental loss of this owner.
@@ -34,6 +48,7 @@ pub(crate) struct FlushPage {
     mapping: Option<DeviceMapping>,
     saved: Option<u32>,
     exposed: bool,
+    programmed: bool,
     retiring: bool,
 }
 impl FlushPage {
@@ -54,6 +69,7 @@ impl FlushPage {
             mapping: None,
             saved: None,
             exposed: false,
+            programmed: false,
             retiring: false,
         })
     }
@@ -81,6 +97,9 @@ impl FlushPage {
     }
     pub(crate) fn address(&self) -> Option<u64> {
         self.mapping.map(|mapping| mapping.address)
+    }
+    pub(crate) fn programmed(&self) -> bool {
+        self.programmed
     }
     /// Allocation/map failures retain completed stages; retry never duplicates
     /// an existing allocation. No register or engine is touched by preparation.
@@ -127,9 +146,40 @@ impl FlushPage {
             self.saved = Some(found);
         }
         self.exposed = true;
+        self.programmed = false;
         guard
             .write32(REGISTER, (address >> 8) as u32)
-            .map_err(Error::Register)
+            .map_err(Error::Register)?;
+        self.programmed = true;
+        Ok(())
+    }
+
+    /// Check completion without issuing another request. The low two bits are
+    /// the framebuffer-flush busy field polled by _nv018613rm.
+    pub(crate) fn wait_idle(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        default_us: u32,
+    ) -> Result<(), Error> {
+        self.same_gpu(guard)?;
+        if !self.exposed {
+            return Ok(());
+        }
+        let deadline = crate::clock::LinuxClock
+            .monotonic_ns()
+            .saturating_add(u64::from(default_us) * 1000);
+        loop {
+            let value = guard.read32(0x70000).map_err(Error::Register)?;
+            if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
+                return Err(Error::Register(NvStatus(0xffff)));
+            }
+            if value & 3 == 0 {
+                return Ok(());
+            }
+            if crate::clock::LinuxClock.monotonic_ns() >= deadline {
+                return Err(Error::Timeout);
+            }
+        }
     }
     /// # Safety
     /// Under this same GPU's operation guard, every request that could use this
@@ -141,14 +191,33 @@ impl FlushPage {
         &mut self,
         guard: &mut LockedGpuRegisters,
     ) -> Result<Option<GpuLease>, Error> {
+        unsafe { self.close(guard, true) }
+    }
+
+    /// # Safety
+    /// Same quiescence and exclusion requirements as close_after_quiescence.
+    /// First-open owns no previous DMA target and clears the register.
+    pub(crate) unsafe fn close(
+        &mut self,
+        guard: &mut LockedGpuRegisters,
+        restore_saved: bool,
+    ) -> Result<Option<GpuLease>, Error> {
         if self.gpu.is_none() {
             return Ok(None);
         }
         self.same_gpu(guard)?;
         self.retiring = true;
+        self.programmed = false;
         if self.exposed {
-            let saved = self.saved.ok_or(Error::State)?;
-            guard.write32(REGISTER, saved).map_err(Error::Register)?;
+            let address = if restore_saved {
+                self.saved.ok_or(Error::State)?
+            } else {
+                0
+            };
+            guard.write32(REGISTER, address).map_err(Error::Register)?;
+            if !restore_saved && guard.read32(REGISTER).map_err(Error::Register)? != 0 {
+                return Err(Error::Register(NvStatus(0xffff)));
+            }
             self.exposed = false;
             self.saved = None;
         }

@@ -16,6 +16,13 @@ pub(crate) struct Inputs {
     instance: u32,
 }
 impl Inputs {
+    pub(crate) fn timing(&self) -> Result<(GpuId, u32), NvStatus> {
+        Ok((
+            self.data.gpu.ok_or(timeout::INVALID_STATE)?,
+            self.data.default_us,
+        ))
+    }
+
     /// Reads only the actual configured record and its retained identity.
     /// Parent reset/connection fields remain stable under the operation guard.
     pub(crate) fn capture<I: timeout_runtime::Identity>(
@@ -119,6 +126,13 @@ impl<'a, 'entry, R: RegisterIo, S: Services, H: Hooks> Wait<'a, 'entry, R, S, H>
         timer.check(self, &data, line)
     }
 }
+
+impl<R, S> Wait<'_, '_, R, S, nv_rs_core::gpu::gp106_early::EarlyHooks> {
+    pub(crate) fn early_audit(&self) -> nv_rs_core::gpu::gp106_early::Audit {
+        self.hooks.audit
+    }
+}
+
 impl<R: RegisterIo, S: Services, H: Hooks> RegisterIo for Wait<'_, '_, R, S, H> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.registers.read32(offset)
