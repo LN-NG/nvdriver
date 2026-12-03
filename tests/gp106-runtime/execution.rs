@@ -20,6 +20,12 @@ impl Runtime {
     fn new() -> Self {
         let pci = unsafe { fixture_pci_create() };
         assert!(!pci.is_null());
+        Self::attach(pci)
+    }
+
+    /// First-open preparation of an existing device: bootstrap memory, firmware,
+    /// the retained ACR owner and the register model.
+    fn attach(pci: *mut c_void) -> Self {
         PRIMARY_PCI.store(pci as usize, Ordering::Relaxed);
         unsafe { fixture_flush_address(u64::from(DMA) << 8) };
         Bar2World::reset();
@@ -227,6 +233,59 @@ fn first_open_parks_the_runtime_worker_after_acceptance_and_on_reentry() {
         Err(-110)
     );
     assert!(!polled.get(), "a failed first open is reported, not parked");
+    gpu.finish();
+}
+
+/// A power transition loses the SEC2 HS image, so the acceptance the host
+/// cached cannot be reused: the next open must re-run the ACR rather than skip
+/// the upload on the old certificate.
+#[test]
+fn pm_power_transition_invalidates_the_cached_acceptance() {
+    let gpu = Runtime::new();
+    assert_eq!(gpu.boot(), Ok(()));
+    assert!(gpu.certified());
+    assert_eq!(model(cpu_starts), 1);
+    let pci = gpu.lease.pci;
+    // The GPU powers down: the retained owner and its acceptance are dropped.
+    unsafe { gp106_owner::invalidate_power_state(pci) };
+    assert!(!unsafe { gp106_owner::memory_ready(pci) });
+    assert!(!gpu.certified());
+    assert!(
+        STORAGE.lock().unwrap().is_empty(),
+        "the retained images are released with the slot"
+    );
+    // The resumed device discovers memory and runs the ACR again. The register
+    // model is rebuilt here, so a single HS start is the whole re-run: trusting
+    // the old certificate would have left this bus untouched.
+    let gpu = Runtime::attach(pci);
+    assert!(!gpu.certified());
+    assert_eq!(model(cpu_starts), 0);
+    assert_eq!(gpu.boot(), Ok(()));
+    assert!(gpu.certified());
+    assert_eq!(model(cpu_starts), 1, "the resumed device runs the HS image");
+    gpu.finish();
+
+    // A run that was never retired keeps its resources and its re-entry guard:
+    // a power transition must not turn a failed open into a success.
+    let gpu = Runtime::new();
+    change(|bus| {
+        bus.halt_ok = false;
+        bus.fail_stop = true;
+        bus.flush_lodged = true;
+    });
+    assert_eq!(gpu.boot(), Err(-110));
+    assert!(gpu.cleanup_pending());
+    unsafe { gp106_owner::invalidate_power_state(gpu.lease.pci) };
+    assert!(
+        unsafe { gp106_owner::memory_ready(gpu.lease.pci) },
+        "an unretired slot is kept"
+    );
+    change(|bus| {
+        bus.fail_stop = false;
+        bus.flush_lodged = false;
+        bus.flush_busy = 0;
+    });
+    assert_eq!(gpu.boot(), Err(-110), "the stored failure still wins");
     gpu.finish();
 }
 

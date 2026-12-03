@@ -213,12 +213,19 @@ def selected_families(arguments):
     return ()
 
 
+def _overlaps(first, second):
+    """True when one resolved path is the other or lives inside it."""
+    return first == second or first.is_relative_to(second) or second.is_relative_to(first)
+
+
 def reject_conflicting_targets(arguments):
-    """Refuse a run whose package paths alias each other before anything is written.
+    """Refuse a run whose output paths overlap before anything is written.
 
     `--family all --out .../gp106-acr.fw` would otherwise write the GV100
     container first and overwrite it with the GP106 pack, leaving a container
-    that matches neither `--check` result.
+    that matches neither `--check` result. A nested target is the same defect
+    one directory down (`--manifest .../gp106-acr.fw/manifest.json`), and a write
+    that lands on the `--rm-object` input would destroy the data being read.
     """
     targets = []
     if arguments.family in ("gv100", "all"):
@@ -226,15 +233,23 @@ def reject_conflicting_targets(arguments):
         targets.append(("the GV100 manifest (--manifest)", arguments.manifest))
     for family_name in selected_families(arguments):
         targets.append((f"{family_name}.fw", package_path(arguments, family_name)))
-    seen = {}
-    for label, path in targets:
-        key = path.resolve()
-        if key in seen:
+    resolved = [(label, path, path.resolve()) for label, path in targets]
+    for index, (label, path, key) in enumerate(resolved):
+        for other_label, other_path, other in resolved[index + 1:]:
+            if _overlaps(key, other):
+                raise SystemExit(
+                    f"{label} ({path}) and {other_label} ({other_path}) overlap; "
+                    "choose paths that neither alias nor contain each other"
+                )
+    if arguments.check:
+        return
+    source = arguments.rm_object.resolve()
+    for label, path, key in resolved:
+        if _overlaps(key, source):
             raise SystemExit(
-                f"{label} and {seen[key]} would be written to the same path {path}; "
-                "choose an --out directory or file no pack uses"
+                f"{label} ({path}) overlaps the --rm-object input {arguments.rm_object}; "
+                "writing there would overwrite the object being read"
             )
-        seen[key] = label
 
 
 def main(argv=None) -> int:

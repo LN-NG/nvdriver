@@ -1068,6 +1068,96 @@ fn gp106_locked_owner_enforces_node_lock_order_and_removal_safety() {
     assert!(STORAGE.lock().unwrap().is_empty());
 }
 
+/// The selector restores a failed discovery owes are kept per device instance,
+/// so a new card on the same BDF cannot inherit one, and a full table refuses
+/// the reservation instead of dropping the record silently.
+#[test]
+fn gp106_vram_selector_records_are_per_device_and_refused_when_full() {
+    let no = gp106_owner::NO_VRAM_SELECTOR;
+    let tokens: Vec<*mut c_void> = (200..216).map(|n| n as *mut c_void).collect();
+    let mut records = Vec::new();
+    for &pci in &tokens {
+        records.push(gp106_owner::reserve_vram_selector_slot(pci).unwrap());
+    }
+    // Every record is in use: the next device is refused with -ENOSPC before it
+    // can switch a selector.
+    assert_eq!(
+        gp106_owner::reserve_vram_selector_slot(300usize as *mut c_void),
+        Err(-28)
+    );
+    // A device that already owns a record reuses it.
+    assert_eq!(
+        gp106_owner::reserve_vram_selector_slot(tokens[5]).unwrap(),
+        records[5]
+    );
+    // Records are independent, and clearing one selector leaves the other owed.
+    gp106_owner::settle_vram_selector_slot(records[3], (Some(7), Some(2)));
+    assert_eq!(
+        gp106_owner::pending_vram_selectors(records[3]),
+        Some((7, 2))
+    );
+    gp106_owner::clear_pending_vram_selector(records[3], gp106_owner::VramSelector::Wpr);
+    assert_eq!(
+        gp106_owner::pending_vram_selectors(records[3]),
+        Some((no, 2))
+    );
+    assert_eq!(
+        gp106_owner::pending_vram_selectors(records[4]),
+        Some((no, no))
+    );
+    // A record that owes nothing is released and free for the next device.
+    gp106_owner::settle_vram_selector_slot(records[4], (None, None));
+    assert_eq!(gp106_owner::pending_vram_selectors(records[4]), None);
+    assert_eq!(
+        gp106_owner::reserve_vram_selector_slot(300usize as *mut c_void),
+        Ok(records[4])
+    );
+    for &pci in &tokens {
+        gp106_owner::clear_vram_selector_records(pci);
+    }
+    gp106_owner::clear_vram_selector_records(300usize as *mut c_void);
+}
+
+/// Retiring a device instance drops the restore it still owed, so a later
+/// allocation at the same address starts clean.
+#[test]
+fn gp106_vram_selector_record_is_dropped_with_its_device() {
+    // The fixture's identity map keeps `pci == 1` for gpu 0.
+    let pci = 1usize as *mut c_void;
+    let no = gp106_owner::NO_VRAM_SELECTOR;
+    LOCKS.lock().unwrap().listed_gpus.insert(0);
+    unsafe { gp106_owner::prepare_memory(pci, facts()) }.unwrap();
+    let record = gp106_owner::reserve_vram_selector_slot(pci).unwrap();
+    gp106_owner::settle_vram_selector_slot(record, (Some(7), None));
+    assert_eq!(gp106_owner::pending_vram_selectors(record), Some((7, no)));
+    // Device removal retires the slot and the restore it owed.
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        gp106_owner::deactivate_gpu_locked(0);
+        nv_rs_rmapi_node_unlock();
+    }
+    assert!(!unsafe { gp106_owner::memory_ready(pci) });
+    assert_eq!(gp106_owner::pending_vram_selectors(record), None);
+    // The record is free for the next device instance.
+    assert_eq!(
+        gp106_owner::reserve_vram_selector_slot(9usize as *mut c_void),
+        Ok(record)
+    );
+    gp106_owner::clear_vram_selector_records(9usize as *mut c_void);
+    // A record can outlive a discovery that failed before the owner was
+    // published: removal drops it by BDF even though there is no slot.
+    let orphan = 5usize as *mut c_void;
+    let orphan_record = gp106_owner::reserve_vram_selector_slot(orphan).unwrap();
+    gp106_owner::settle_vram_selector_slot(orphan_record, (None, Some(3)));
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        gp106_owner::deactivate_gpu_locked(4);
+        nv_rs_rmapi_node_unlock();
+    }
+    assert_eq!(gp106_owner::pending_vram_selectors(orphan_record), None);
+    assert!(STORAGE.lock().unwrap().is_empty());
+}
+
 /// A slot whose retirement failed keeps its PCI token; a replacement device on
 /// the same BDF (same `gpu_id`, new token) must still be admitted, while the
 /// retained slot keeps blocking only its own device.
@@ -2139,6 +2229,85 @@ fn gp106_sec2_scrub_timeout_keeps_the_stop_pending_until_the_scrub_completes() {
         })
     }
     .unwrap();
+    retire(pci);
+    assert!(!unsafe { gp106_owner::memory_ready(pci) });
+    assert!(STORAGE.lock().unwrap().is_empty());
+}
+
+/// A transfer error part-way through the disable phase must not leave the run
+/// looking stopped: the next attempt finishes the pulse and the scrub instead of
+/// trusting the PMC enable bit the hardware already cleared.
+#[test]
+fn gp106_sec2_disable_transfer_errors_keep_the_pending_step() {
+    let pci = 1usize as *mut c_void;
+    let pulses = |bus: &RunBus| {
+        bus.writes
+            .iter()
+            .filter(|&&(offset, _)| offset == 0x87_3c0)
+            .count()
+    };
+    // The transfer fails while polling the interface scrub: the engine bit is
+    // already clear on the hardware.
+    chain(true);
+    with_run_bus(|bus| bus.halt_ok = false);
+    assert_eq!(run(pci), Err(-110));
+    with_run_bus(|bus| {
+        bus.regs.insert(0x87_10c, 6);
+        bus.fail_read_at = Some(0x87_10c);
+    });
+    assert_eq!(stop(pci), Err(-5));
+    assert_eq!(
+        model(|bus| bus.get(0x200)),
+        0,
+        "the cleared engine bit reached the hardware"
+    );
+    unsafe {
+        gp106_owner::with_acr(pci, |owner| {
+            assert!(owner.sec2_needs_stop());
+            assert!(!owner.can_deactivate());
+        })
+    }
+    .unwrap();
+    // Drain the transport error, keep the scrub busy: the retry keeps waiting
+    // and never reports the stop it did not confirm.
+    with_run_bus(|bus| bus.fail_read_at = None);
+    let pulsed = model(pulses);
+    assert_eq!(stop(pci), Err(-110));
+    assert_eq!(model(pulses), pulsed, "the retry does not pulse again");
+    unsafe { gp106_owner::with_acr(pci, |owner| assert!(owner.sec2_needs_stop())) }.unwrap();
+    // The scrub completes and the same retry owns the stop.
+    with_run_bus(|bus| bus.regs.insert(0x87_10c, 0));
+    assert_eq!(stop(pci), Ok(()));
+    unsafe {
+        gp106_owner::with_acr(pci, |owner| {
+            let run = owner.run_state().unwrap();
+            assert!(!run.state.resources.running);
+            assert!(run.state.irq_restored);
+            assert!(!owner.sec2_needs_stop());
+        })
+    }
+    .unwrap();
+    retire(pci);
+    assert!(!unsafe { gp106_owner::memory_ready(pci) });
+    assert!(STORAGE.lock().unwrap().is_empty());
+
+    // The pulse kick itself fails after the engine bit was cleared: the pulse
+    // is still owed, so the retry has to issue it.
+    chain(true);
+    with_run_bus(|bus| bus.halt_ok = false);
+    assert_eq!(run(pci), Err(-110));
+    with_run_bus(|bus| bus.fail_write_at = Some((0x87_3c0, 1)));
+    assert_eq!(stop(pci), Err(-5));
+    assert_eq!(model(|bus| bus.get(0x200)), 0);
+    with_run_bus(|bus| bus.fail_write_at = None);
+    let pulsed = model(pulses);
+    assert_eq!(stop(pci), Ok(()));
+    assert_eq!(
+        model(pulses),
+        pulsed + 2,
+        "the retry issues the owed interface pulse"
+    );
+    assert_eq!(model(|bus| bus.get(0x87004)), SAVED_IRQ);
     retire(pci);
     assert!(!unsafe { gp106_owner::memory_ready(pci) });
     assert!(STORAGE.lock().unwrap().is_empty());

@@ -1742,23 +1742,28 @@ fn boot_gp106_memory(lease: &GpuLease, runtime: bool) -> Result<(), i32> {
         registers: &mut guard,
         error: None,
     };
-    // A previous discovery that aborted before its selector restore left the
-    // WPR/VPR window switched; finish that restore before this sequence
-    // switches a selector again.
-    restore_pending_vram_selectors(pci, &mut io)?;
+    // Reserve this device's selector-restore record before `discover` can switch
+    // a selector, so a restore this frame cannot finish always has somewhere to
+    // live. A full table refuses here, before any register is written.
+    #[cfg(not(nv_rs_edu_guest))]
+    let record = crate::gp106_owner::reserve_vram_selector_slot(pci)?;
+    // A previous discovery that aborted before its restore left the WPR/VPR
+    // window switched; finish that restore before switching a selector again.
+    #[cfg(not(nv_rs_edu_guest))]
+    restore_pending_vram_selectors(record, &mut io)?;
     let facts = match probe.discover(&mut io) {
-        Ok(facts) => facts,
+        Ok(facts) => {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::gp106_owner::release_vram_selector_slot(record);
+            facts
+        }
         Err(error) => {
             let original = io.error;
             let _ = probe.recover(&mut io);
             // Keep whatever restore this frame could not finish, so the next
-            // discovery on this GPU completes it instead of losing it.
-            let (wpr, vpr) = probe.pending_selectors();
-            if wpr.is_some() || vpr.is_some() {
-                retain_pending_vram_selectors(pci, (wpr, vpr));
-            } else {
-                clear_pending_vram_selectors(pci);
-            }
+            // discovery on this device completes it instead of losing it.
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::gp106_owner::settle_vram_selector_slot(record, probe.pending_selectors());
             return Err(original.or(io.error).unwrap_or(match error {
                 vram::Error::VprScrubRequired => -95,
                 _ => -5,
@@ -2787,100 +2792,29 @@ const EMPTY_RETAINED_GDDR5X: RetainedGddr5xBaseline = RetainedGddr5xBaseline {
 
 static RETAINED_GDDR5X_BASELINES: [RetainedGddr5xBaseline; 16] = [EMPTY_RETAINED_GDDR5X; 16];
 
-/// The WPR/VPR selector values a GP106 discovery still owes the hardware after
-/// its own restore failed. Held per BDF, outside any caller frame, so the next
-/// discovery on the same GPU finishes the restore before switching a selector.
-struct RetainedVramSelectors {
-    bdf_key: core::sync::atomic::AtomicU64,
-    wpr: core::sync::atomic::AtomicU32,
-    vpr: core::sync::atomic::AtomicU32,
-}
-
-/// No restore owed for that selector.
-const NO_VRAM_SELECTOR: u32 = u32::MAX;
-
-#[allow(clippy::declare_interior_mutable_const)]
-const EMPTY_RETAINED_VRAM_SELECTORS: RetainedVramSelectors = RetainedVramSelectors {
-    bdf_key: core::sync::atomic::AtomicU64::new(0),
-    wpr: core::sync::atomic::AtomicU32::new(NO_VRAM_SELECTOR),
-    vpr: core::sync::atomic::AtomicU32::new(NO_VRAM_SELECTOR),
-};
-
-static RETAINED_VRAM_SELECTORS: [RetainedVramSelectors; 8] = [EMPTY_RETAINED_VRAM_SELECTORS; 8];
-
-fn retain_pending_vram_selectors(
-    pci: *mut core::ffi::c_void,
-    pending: (Option<u32>, Option<u32>),
-) {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    let wpr = pending.0.unwrap_or(NO_VRAM_SELECTOR);
-    let vpr = pending.1.unwrap_or(NO_VRAM_SELECTOR);
-    for slot in RETAINED_VRAM_SELECTORS.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.wpr.store(wpr, Ordering::Release);
-            slot.vpr.store(vpr, Ordering::Release);
-            return;
-        }
-    }
-    for slot in RETAINED_VRAM_SELECTORS.iter() {
-        if slot
-            .bdf_key
-            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            slot.wpr.store(wpr, Ordering::Release);
-            slot.vpr.store(vpr, Ordering::Release);
-            return;
-        }
-    }
-}
-
-fn load_pending_vram_selectors(pci: *mut core::ffi::c_void) -> Option<(u32, u32)> {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    RETAINED_VRAM_SELECTORS.iter().find_map(|slot| {
-        (slot.bdf_key.load(Ordering::Acquire) == key).then(|| {
-            (
-                slot.wpr.load(Ordering::Acquire),
-                slot.vpr.load(Ordering::Acquire),
-            )
-        })
-    })
-}
-
-fn clear_pending_vram_selectors(pci: *mut core::ffi::c_void) {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    for slot in RETAINED_VRAM_SELECTORS.iter() {
-        if slot.bdf_key.load(Ordering::Acquire) == key {
-            slot.wpr.store(NO_VRAM_SELECTOR, Ordering::Release);
-            slot.vpr.store(NO_VRAM_SELECTOR, Ordering::Release);
-            slot.bdf_key.store(0, Ordering::Release);
-            return;
-        }
-    }
-}
-
-/// Writes back the selectors a previous discovery on this GPU could not
-/// restore, in the order `vram::Probe::recover` uses. A write that fails keeps
-/// the retained values and reports its own errno.
+/// Writes back the selectors this device's record still owes, in the order
+/// `vram::Probe::recover` uses, and clears each one as soon as its write lands
+/// so a partial restore never repeats a selector.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn restore_pending_vram_selectors(
-    pci: *mut core::ffi::c_void,
-    io: &mut Gp106MemoryIo<'_>,
-) -> Result<(), i32> {
+fn restore_pending_vram_selectors(record: usize, io: &mut Gp106MemoryIo<'_>) -> Result<(), i32> {
+    use crate::gp106_owner::{NO_VRAM_SELECTOR, VramSelector};
     use nv_rs_core::mmu::pramin::Registers as _;
-    let Some((wpr, vpr)) = load_pending_vram_selectors(pci) else {
+    let Some((wpr, vpr)) = crate::gp106_owner::pending_vram_selectors(record) else {
         return Ok(());
     };
-    if wpr != NO_VRAM_SELECTOR && io.write32(0x100cd4, wpr).is_err() {
-        return Err(io.error.unwrap_or(-5));
+    if wpr != NO_VRAM_SELECTOR {
+        if io.write32(0x100cd4, wpr).is_err() {
+            return Err(io.error.unwrap_or(-5));
+        }
+        crate::gp106_owner::clear_pending_vram_selector(record, VramSelector::Wpr);
     }
-    if vpr != NO_VRAM_SELECTOR && io.write32(0x100cd0, vpr).is_err() {
-        return Err(io.error.unwrap_or(-5));
+    if vpr != NO_VRAM_SELECTOR {
+        if io.write32(0x100cd0, vpr).is_err() {
+            return Err(io.error.unwrap_or(-5));
+        }
+        crate::gp106_owner::clear_pending_vram_selector(record, VramSelector::Vpr);
     }
-    clear_pending_vram_selectors(pci);
     Ok(())
 }
 
@@ -3083,6 +3017,18 @@ fn boot_gp106_runtime(lease: &GpuLease, level: u32) -> Result<(), i32> {
         }
         Ok(())
     })?
+}
+
+/// Drops the GP106 owner's cached acceptance when the device loses power, so the
+/// next open re-discovers memory and re-runs the ACR instead of trusting a
+/// certificate the power cycle invalidated. The PM entry points call this
+/// before the runtime worker is stopped or restarted.
+/// # Safety
+/// `pci` is the live lease of a bound device; no lock is held on entry.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp106_power_transition(pci: *mut core::ffi::c_void) {
+    unsafe { crate::gp106_owner::invalidate_power_state(pci) };
 }
 
 /// Resolves `(runtime_engines, bringup_level)` uniformly across GSP-RM, Maxwell/Pascal,

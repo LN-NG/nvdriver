@@ -24,6 +24,7 @@ extern void nv_rs_gpu_pm_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume(void *storage, u32 *out_flags);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
+extern void nv_rs_gp106_power_transition(struct nv_rs_pci *pci);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 
@@ -164,6 +165,19 @@ static void nv_rs_remove(struct pci_dev *pdev)
  * nvidia/nv.c (nv_pmops_*, nvidia_suspend/resume, nvidia_transition_dynamic_power)
  * and nv-kernel.o_binary (rm_power_management @ 0x6ee4bd0,
  * rm_transition_dynamic_power @ 0x6ee4ee0). */
+
+/* A power transition discards VRAM and the SEC2 HS image, so the acceptance the
+ * GP106 owner cached on the host is invalid: dropping it makes the next open
+ * re-run the ACR instead of skipping the upload on a stale certificate. */
+static void nv_rs_pm_drop_gp106_acceptance(struct nv_rs_gpu_owner *owner)
+{
+    struct nv_rs_pci *pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return;
+    nv_rs_gp106_power_transition(pci);
+    nv_rs_pci_put(pci);
+}
+
 static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -181,19 +195,30 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     if (decision < 0)
         return -EIO;
     if (decision == 0) {
+        /* A certified device that already sits idle still loses its VRAM and
+         * HS image across the system sleep, so its cached acceptance goes too. */
+        nv_rs_pm_drop_gp106_acceptance(owner);
         if (action == NV_RS_PM_ACTION_STANDBY)
             pci_save_state(pdev);
         return 0;
     }
 
+    /* The device loses power from here: the GP106 owner drops the acceptance it
+     * cached on the host so the next open re-runs the ACR instead of trusting
+     * a certificate the power cycle invalidates. */
+    nv_rs_pm_drop_gp106_acceptance(owner);
     /* Notify modeset first (nv.c:4527), then quiesce runtime engines/channels. */
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = nv_rs_gpu_pm_verify_alive(gpu) != 0;
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
-    if (!lost)
+    if (!lost) {
         nv_rs_gpu_owner_runtime_stop(owner);
-    else
+        /* The worker's park/teardown may have re-armed nothing, but the
+         * acceptance must be gone before the device powers off. */
+        nv_rs_pm_drop_gp106_acceptance(owner);
+    } else {
         dev_warn(dev, "GPU appears lost during PM suspend; skipping engine teardown\n");
+    }
 
     pci_save_state(pdev);
     pci_disable_device(pdev);
@@ -216,9 +241,16 @@ static int nv_rs_pm_do_resume(struct device *dev)
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
         return -EIO;
-    if (decision == 0)
+    if (decision == 0) {
+        /* Nested resume of a device that stayed powered still cannot keep an
+         * acceptance the transition may have invalidated. */
+        nv_rs_pm_drop_gp106_acceptance(owner);
         return 0;
+    }
 
+    /* A resume after a power cycle also invalidates the host-side acceptance,
+     * even when the suspend path was skipped (lost GPU or hibernation). */
+    nv_rs_pm_drop_gp106_acceptance(owner);
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
     error = pci_enable_device_mem(pdev);
@@ -320,6 +352,8 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         return -EIO;
     if (decision == 1) {
         nv_rs_gpu_owner_runtime_stop(owner);
+        /* D3hot drops the VRAM contents and the HS image with them. */
+        nv_rs_pm_drop_gp106_acceptance(owner);
         pci_save_state(pdev);
         pci_disable_device(pdev);
         pci_set_power_state(pdev, PCI_D3hot);
@@ -350,6 +384,9 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         pci_set_master(pdev);
         if (nv_rs_gpu_pm_verify_alive(gpu))
             return -EIO;
+        /* The acceptance is re-established by the restarted worker below; the
+         * one cached before D3hot cannot be reused. */
+        nv_rs_pm_drop_gp106_acceptance(owner);
         if ((flags & NV_RS_PM_RESUME_RESTART_RUNTIME) && nv_rs_runtime_engines()) {
             struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
             if (lease)

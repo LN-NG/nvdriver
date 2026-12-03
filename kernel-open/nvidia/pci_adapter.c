@@ -2,7 +2,9 @@
 /* Linux ownership/access adapter. GPU algorithms and ordering live in Rust. */
 #ifdef NV_RS_PCI_HOST_FIXTURE
 #include "pci_mock.h"
+#ifndef NV_RS_PCI_FIXTURE_NO_APERTURE_HANDOFF
 #define NV_RS_HAS_APERTURE_HANDOFF 1
+#endif
 #else
 #include <linux/pci.h>
 #include <linux/moduleparam.h>
@@ -199,7 +201,13 @@ static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
             return error;
     }
 #else
-    (void)runtime;
+    /* Before 6.0 the aperture helper exists only inside DRM, and this module
+     * must not depend on the DRM subsystem for it. Taking the runtime over
+     * without releasing the firmware framebuffer is refused instead of reported
+     * as a successful open; the diagnostic open never hands off and is
+     * unaffected. */
+    if (runtime)
+        return -EOPNOTSUPP;
 #endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
     /* Unlock Resizable BAR1 automatically (enabled by default, no GeForce/product-tier gate).

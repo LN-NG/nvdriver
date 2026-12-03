@@ -120,6 +120,19 @@ pub(crate) struct Diagnostics {
     pub recovery_already_set: u32,
 }
 
+/// How far a failed SEC2 disable phase got, so a retry finishes it instead of
+/// trusting the PMC enable bit it already cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DisableProgress {
+    /// No disable step has reached the hardware.
+    Idle,
+    /// The PMC engine bit was cleared (or may have been); the interface pulse
+    /// and its scrub are still owed.
+    PulsePending,
+    /// The pulse fell; only the interface scrub has to be confirmed.
+    ScrubPending,
+}
+
 /// The retained state of one run, updated in the owner's CPU metadata.
 #[derive(Debug)]
 pub(crate) struct Run {
@@ -129,14 +142,15 @@ pub(crate) struct Run {
     pub fields: control::ResetFields,
     pub diagnostics: Diagnostics,
     disabled_for_cleanup: bool,
-    /// The disable phase cleared the PMC enable bit but its interface scrub did
-    /// not report completion. Kept separately from that bit so a retry still has
-    /// to confirm the scrub instead of reading the cleared bit as "stopped".
-    interface_scrub_pending: bool,
+    /// How far the disable phase of `_nv028467rm` got. Kept separately from the
+    /// PMC enable bit it clears, so a retry completes the pulse and the scrub
+    /// instead of reading the cleared bit as "stopped". One byte on the owner's
+    /// metadata, `Idle` is zero.
+    disable_progress: DisableProgress,
 }
 impl Run {
     pub(crate) fn needs_stop(&self) -> bool {
-        self.needs_disable() || self.interface_scrub_pending || self.irq_pending()
+        self.needs_disable() || self.disable_progress != DisableProgress::Idle || self.irq_pending()
     }
 
     fn needs_disable(&self) -> bool {
@@ -154,7 +168,7 @@ impl Run {
             removal: Removal::new(),
             bar2_slots: Bar2Slots::empty(),
             disabled_for_cleanup: false,
-            interface_scrub_pending: false,
+            disable_progress: DisableProgress::Idle,
             fields: control::ResetFields {
                 capable: false,
                 flag_3ab: false,
@@ -474,11 +488,16 @@ pub(crate) fn execute<R: RegisterIo>(
     admission: Admission,
 ) -> Result<(), i32> {
     let mut hooks = EarlyHooks::default();
+    // The run path starts the engine; only `stop_sec2` clears it, so no PMC
+    // engine bit and no disable progress belong to this view.
+    let mut progress = DisableProgress::Idle;
     let mut timed = StopIo {
         registers,
         hooks: &mut hooks,
         gpu,
         default_us,
+        engine_mask: 0,
+        progress: &mut progress,
     };
     execute_timed(acr, heap, &mut timed, pci, default_us, admission)
 }
@@ -651,12 +670,36 @@ struct StopIo<'a, R: RegisterIo> {
     hooks: &'a mut EarlyHooks,
     gpu: GpuId,
     default_us: u32,
+    /// The PMC bit this run clears, or `0` when the owner never recorded one.
+    engine_mask: u32,
+    /// Progress of the disable phase, written through even when a transfer
+    /// fails, so the retry knows which steps already reached the hardware.
+    progress: &'a mut DisableProgress,
+}
+impl<R: RegisterIo> StopIo<'_, R> {
+    /// The pulse and its scrub reported completion: nothing is outstanding.
+    fn settled(&mut self) {
+        *self.progress = DisableProgress::Idle;
+    }
 }
 impl<R: RegisterIo> RegisterIo for StopIo<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.registers.read32(offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        // Record before the store is attempted: a failed transfer may still
+        // have reached the hardware, so the retry must never assume the bit is
+        // still set or the pulse was never issued.
+        if self.engine_mask != 0 && offset == 0x200 && value & self.engine_mask == 0 {
+            if *self.progress == DisableProgress::Idle {
+                *self.progress = DisableProgress::PulsePending;
+            }
+        } else if offset == boot::BASE + 0x3c0
+            && value & 1 == 0
+            && *self.progress == DisableProgress::PulsePending
+        {
+            *self.progress = DisableProgress::ScrubPending;
+        }
         self.registers.write32(offset, value)
     }
 }
@@ -717,7 +760,7 @@ const INTERFACE_SCRUB_LINE: u32 = 0x56;
 /// without pulsing the interface again. Only the status poll of that sequence
 /// is repeated: the PMC enable bit is already clear, so a second
 /// `control::reset` would skip the scrub and report it as never started.
-fn confirm_interface_scrub(io: &mut impl control::Io) -> Result<NvStatus, i32> {
+fn confirm_interface_scrub<I: control::Io>(io: &mut I) -> Result<NvStatus, i32> {
     let mut timer = io.timeout_start().map_err(|_| -5)?;
     loop {
         if io.read32(INTERFACE_SCRUB_STATUS).map_err(|_| -5)? & INTERFACE_SCRUB_BUSY == 0 {
@@ -730,6 +773,25 @@ fn confirm_interface_scrub(io: &mut impl control::Io) -> Result<NvStatus, i32> {
             return Ok(status);
         }
     }
+}
+
+/// Finishes the interface pulse a failed disable phase left pending: the same
+/// two `BASE + 0x3c0` steps `control::reset` issues (kick, then fall) and the
+/// scrub kick with its confirmation. The PMC engine bit is already clear, so
+/// `control::reset` cannot be used to reach this sequence a second time.
+fn finish_disable_pulse<R: RegisterIo>(io: &mut StopIo<'_, R>) -> Result<(), i32> {
+    let kick = io.read32(boot::BASE + 0x3c0).map_err(|_| -5)?;
+    io.write32(boot::BASE + 0x3c0, kick | 1).map_err(|_| -5)?;
+    let kick = io.read32(boot::BASE + 0x3c0).map_err(|_| -5)?;
+    io.write32(boot::BASE + 0x3c0, kick & !1).map_err(|_| -5)?;
+    let value = io.read32(boot::BASE + 0x40).map_err(|_| -5)?;
+    io.write32(boot::BASE + 0x40, value).map_err(|_| -5)?;
+    let scrub = confirm_interface_scrub(&mut *io)?;
+    if scrub != NvStatus::OK {
+        return Err(status_errno(scrub));
+    }
+    io.settled();
+    Ok(())
 }
 
 /// Explicit recovery after a halt timeout: run the disable phase of
@@ -752,29 +814,22 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
         return Ok(());
     }
     let mut hooks = EarlyHooks::default();
+    // `pending` is the state this attempt starts from; `progress` is what the
+    // stores below actually send, and whichever step is still outstanding is
+    // what the run keeps for the next attempt.
+    let pending = run.disable_progress;
+    let mut progress = pending;
+    let engine_mask = metadata.sec2_engine.map_or(0, |engine| engine.enable_mask);
     let mut io = StopIo {
         registers,
         hooks: &mut hooks,
         gpu,
         default_us,
+        engine_mask,
+        progress: &mut progress,
     };
     let outcome = (|| {
-        if run.interface_scrub_pending {
-            // The previous disable phase already cleared the PMC enable bit, so
-            // `control::reset` would skip its scrub and report it as never
-            // started. Keep waiting for that scrub before owning the stop.
-            let engine_mask = metadata.sec2_engine.ok_or(-22)?.enable_mask;
-            let scrub = confirm_interface_scrub(&mut io)?;
-            if scrub != NvStatus::OK {
-                return Err(status_errno(scrub));
-            }
-            run.interface_scrub_pending = false;
-            if io.read32(0x200).map_err(|_| -5)? & engine_mask != 0 {
-                return Err(-5);
-            }
-            run.state.resources.running = false;
-            run.disabled_for_cleanup = true;
-        } else if run.needs_disable() {
+        if run.needs_disable() {
             let engine_mask = metadata.sec2_engine.ok_or(-22)?.enable_mask;
             let boot0 = io.read32(0).map_err(|_| -5)?;
             let inputs = control::ResetInputs {
@@ -788,13 +843,44 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
                     control::ResetError::Service(status) => status_errno(status),
                 },
             )?;
-            if let Some(scrub) = status.interface_scrub
-                && scrub != NvStatus::OK
-            {
-                run.interface_scrub_pending = true;
-                return Err(status_errno(scrub));
+            // `reset` runs its disable block only while the PMC engine bit is
+            // set. A cleared bit means an earlier attempt already reached the
+            // hardware, so finish the step that attempt left outstanding.
+            match status.interface_scrub {
+                Some(scrub) => {
+                    if scrub != NvStatus::OK {
+                        return Err(status_errno(scrub));
+                    }
+                    io.settled();
+                }
+                None if pending == DisableProgress::PulsePending => finish_disable_pulse(&mut io)?,
+                None if pending == DisableProgress::ScrubPending => {
+                    let scrub = confirm_interface_scrub(&mut io)?;
+                    if scrub != NvStatus::OK {
+                        return Err(status_errno(scrub));
+                    }
+                    io.settled();
+                }
+                None => {}
             }
-            run.interface_scrub_pending = false;
+            if io.read32(0x200).map_err(|_| -5)? & engine_mask != 0 {
+                return Err(-5);
+            }
+            run.state.resources.running = false;
+            run.disabled_for_cleanup = true;
+        } else if pending != DisableProgress::Idle {
+            // Nothing is left to disable, but a step of an earlier attempt may
+            // still be outstanding: complete it before owning the stop.
+            let engine_mask = metadata.sec2_engine.ok_or(-22)?.enable_mask;
+            if pending == DisableProgress::PulsePending {
+                finish_disable_pulse(&mut io)?;
+            } else {
+                let scrub = confirm_interface_scrub(&mut io)?;
+                if scrub != NvStatus::OK {
+                    return Err(status_errno(scrub));
+                }
+            }
+            io.settled();
             if io.read32(0x200).map_err(|_| -5)? & engine_mask != 0 {
                 return Err(-5);
             }
@@ -806,6 +892,14 @@ pub(crate) fn stop_sec2<R: RegisterIo>(
             _ => -5,
         })
     })();
+    // A confirmed stop owes nothing; anything else keeps the step that may
+    // still be outstanding so the retry completes it instead of trusting the
+    // cleared PMC bit.
+    run.disable_progress = if run.disabled_for_cleanup {
+        DisableProgress::Idle
+    } else {
+        progress
+    };
     run.diagnostics.journal_absent = run
         .diagnostics
         .journal_absent
