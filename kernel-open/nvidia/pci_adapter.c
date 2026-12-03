@@ -2,6 +2,7 @@
 /* Linux ownership/access adapter. GPU algorithms and ordering live in Rust. */
 #ifdef NV_RS_PCI_HOST_FIXTURE
 #include "pci_mock.h"
+#define NV_RS_HAS_APERTURE_HANDOFF 1
 #else
 #include <linux/pci.h>
 #include <linux/moduleparam.h>
@@ -18,6 +19,10 @@
 #include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 #include <linux/vgaarb.h>
+#if !defined(NV_RS_PCI_TEST_EDU) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+#include <linux/aperture.h>
+#define NV_RS_HAS_APERTURE_HANDOFF 1
+#endif
 #ifdef NV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE
 #include <asm/video.h>
 #endif
@@ -165,7 +170,8 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
     WRITE_ONCE(p->removed, true);
     mutex_unlock(&p->access);
 }
-int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+static int nv_rs_pci_open_mode(struct pci_dev *pdev, struct nv_rs_pci **out,
+                               bool runtime)
 {
     struct nv_rs_pci *p;
     int error;
@@ -185,6 +191,16 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!(pci_resource_flags(pdev, 0) & IORESOURCE_MEM) ||
         !pci_resource_start(pdev, 0) || pci_resource_len(pdev, 0) < 0xa04)
         return -ENXIO;
+#ifdef NV_RS_HAS_APERTURE_HANDOFF
+    /* Release conflicting firmware apertures before ReBAR and BAR mappings. */
+    if (runtime) {
+        error = aperture_remove_conflicting_pci_devices(pdev, "nvidia_rs");
+        if (error)
+            return error;
+    }
+#else
+    (void)runtime;
+#endif
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
     /* Unlock Resizable BAR1 automatically (enabled by default, no GeForce/product-tier gate).
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
@@ -296,6 +312,14 @@ fail_reference:
     pci_dev_put(p->pdev);
     kfree(p);
     return error;
+}
+int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_mode(pdev, out, false);
+}
+int nv_rs_pci_open_runtime(struct pci_dev *pdev, struct nv_rs_pci **out)
+{
+    return nv_rs_pci_open_mode(pdev, out, true);
 }
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *p, unsigned int bits)
 {

@@ -2079,6 +2079,25 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
+/// Publishes GP106 usable local-memory size without publishing a user video
+/// heap (`video = None`), returning `-ENODEV` if `gpu_id` is not listed.
+/// Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gp106_publish_facts_locked(
+    gpu_id: u32,
+    usable_bytes: u64,
+    publish: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), i32> {
+    unsafe {
+        let node = RMAPI_NODE_PTR.as_mut().ok_or(-19)?;
+        let facts = node.gpus.facts_mut(gpu_id).ok_or(-19)?;
+        publish()?;
+        facts.fb_usable_bytes = Some(usable_bytes);
+        facts.video = None;
+        Ok(())
+    }
+}
+
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
@@ -2823,6 +2842,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         #[cfg(not(nv_rs_edu_guest))]
         {
             crate::ga10x::end(gpu_id);
+            crate::gp106_owner::deactivate_gpu_locked(gpu_id);
             crate::gsp_route::forget_gpu(gpu_id, Some(&mut (*node).gpu_nice));
         }
         // Devices bound to the GPU go first, whoever owns them.
@@ -3642,6 +3662,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             #[cfg(not(nv_rs_edu_guest))]
             {
                 crate::ga10x::end_all();
+                crate::gp106_owner::deactivate_all_locked();
                 crate::gsp_bringup::teardown_all_gsp_sessions();
                 (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).clear_and_free();
                 RMAPI_NODE_PTR = ptr::null_mut();

@@ -17,6 +17,8 @@ mod dma;
 mod fifo_bringup;
 #[path = "../../src/nvidia/kernel/firmware_pack.rs"]
 mod firmware_pack;
+#[path = "../../src/nvidia/kernel/gp106_wait.rs"]
+mod gp106_wait;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 #[path = "../../src/nvidia/kernel/gpu_registry.rs"]

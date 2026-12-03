@@ -1,8 +1,12 @@
 #![allow(dead_code)]
+#[path = "../../src/nvidia/kernel/clock.rs"]
+mod clock;
 #[path = "../../src/nvidia/kernel/device_software.rs"]
 mod device_software;
 #[path = "../../src/nvidia/kernel/dma.rs"]
 mod dma;
+#[path = "../../src/nvidia/kernel/gp106_wait.rs"]
+mod gp106_wait;
 #[path = "../../src/nvidia/kernel/gpu.rs"]
 mod gpu;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
@@ -52,6 +56,7 @@ unsafe extern "C" {
     fn fixture_context(pid: u64, cpu: u32, context: u32, flags: u32);
     fn fixture_fail_context_closes(n: u32);
     fn fixture_boot_config(boot4: u32, fail_at: u32);
+    fn fixture_boot_profile(boot0: u32, boot42: u32);
     fn fixture_boot_reads() -> u32;
     fn fixture_boot_offset(index: u32) -> u64;
 }
@@ -88,6 +93,9 @@ unsafe extern "C" fn unlock(p: *mut c_void) {
     unsafe { fixture_operation_unlock((*p.cast::<Owner>()).operation) }
 }
 unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
+    unsafe { make_profile(0x140000a1, 0x14000000) }
+}
+unsafe fn make_profile(boot0: u32, boot42: u32) -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
     unsafe {
         let pci = fixture_pci_create();
         let raw = Box::into_raw(Box::new(MaybeUninit::<gpu::KernelGpu>::uninit()));
@@ -103,12 +111,12 @@ unsafe fn make() -> (*mut gpu::KernelGpu, *mut c_void, Arc<Counts>) {
         }));
         let info = gpu::ProbeInfo {
             vendor: 0x10de,
-            device: 0x1db5,
+            device: if boot42 >> 24 == 0x13 { 0x1c03 } else { 0x1db5 },
             subvendor: 0x10de,
             subdevice: 0,
-            boot0: 0x140000a1,
+            boot0,
             boot1: 0,
-            boot42: 0x14000000,
+            boot42,
         };
         assert_eq!(
             gpu::nv_rs_gpu_prepare_owned(
@@ -167,6 +175,7 @@ fn setup() {
     unsafe {
         fixture_cpu_alloc_at(0);
         fixture_cpu_free_at(0);
+        fixture_boot_profile(0x140000a1, 0x14000000);
         fixture_context(0x9888, 0, 0, 0)
     }
     software_manager::initialize(HypervisorType::Unknown).unwrap();
@@ -175,6 +184,72 @@ fn teardown() {
     software_manager::shutdown().unwrap();
     assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
     assert_eq!(unsafe { fixture_module_pins() }, 0);
+}
+#[test]
+fn gp106_factory_pins_real_timeout_identity_and_first_open_thread() {
+    let _lock = LOCK.lock().unwrap();
+    setup();
+    unsafe {
+        fixture_boot_profile(0x136000a1, 0x136a1000);
+        fixture_boot_config(0, 0);
+        let (raw, pci, counts) = make_profile(0x136000a1, 0x136a1000);
+        let lease = gpu::GpuLease::acquire_pinned(raw).unwrap();
+        let mut guard = lease.lock_register_io().unwrap();
+        device_software::prepare(&lease, &mut guard).unwrap();
+        let registry = thread_state::Registry::new(
+            Database {
+                setup_flags: 0x87,
+                timeout_flags: 8,
+                compute_ms: 0,
+                non_compute_ms: 0,
+                compute_gpu_mask: 0,
+            },
+            NonZeroU32::new(4).unwrap(),
+        )
+        .unwrap();
+        let mut services = Clock(100);
+        let mut entry = registry
+            .enter(
+                nv_rs_core::gpu::thread_timeout::NODE_DEVICE_INIT,
+                gp106_factory_pins_real_timeout_identity_and_first_open_thread as *const () as u64,
+                &mut services,
+            )
+            .unwrap()
+            .unwrap();
+        let mut product = hypervisor::BuildProduct::current().unwrap();
+        device_software::with(&lease, &mut guard, |mut view| {
+            assert_eq!(
+                (
+                    view.parent.profile().unwrap().architecture,
+                    view.parent.profile().unwrap().implementation
+                ),
+                (0x13, 6)
+            );
+            assert!(matches!(
+                view.gp106_wait_inputs(),
+                Err(timeout_runtime::Error::Quarantined)
+            ));
+            view.initialize_timeout(&mut entry, &mut product, &mut services)
+                .unwrap();
+            let key = view.timeout_key();
+            assert_eq!(
+                view.with_timeout_data(|d| (d.default_us, d.default_flags, d.gpu))
+                    .unwrap(),
+                (4_000_000, 8, Some(key))
+            );
+            assert!(view.gp106_wait_inputs().is_ok());
+        })
+        .unwrap();
+        assert!(entry.timeout_snapshot().non_compute >= 60_000_000_000);
+        assert!(!lease.hardware_ready());
+        drop(entry);
+        drop(registry);
+        drop(guard);
+        remove(raw, pci);
+        drop(lease);
+        assert_eq!(counts.destroyed.load(Ordering::Acquire), 1);
+    }
+    teardown();
 }
 #[test]
 fn distinct_installed_graphs_and_real_scoped_timeout_identity() {

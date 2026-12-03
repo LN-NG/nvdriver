@@ -1,10 +1,20 @@
 #![allow(dead_code)]
+#[path = "../../src/nvidia/kernel/clock.rs"]
+mod clock;
+#[path = "../../src/nvidia/kernel/gp106_hooks.rs"]
+mod gp106_hooks;
+#[path = "../../src/nvidia/kernel/gp106_wait.rs"]
+mod gp106_wait;
+#[path = "gp106_wait.rs"]
+mod gp106_wait_tests;
 #[path = "../../src/nvidia/kernel/hypervisor.rs"]
 mod hypervisor;
 #[path = "../../src/nvidia/kernel/pf_software.rs"]
 mod pf_software;
 #[path = "../../src/nvidia/kernel/registry.rs"]
 mod registry;
+#[path = "../../src/nvidia/kernel/scheduling.rs"]
+mod scheduling;
 #[path = "../../src/nvidia/kernel/system_os.rs"]
 mod system_os;
 #[path = "../../src/nvidia/kernel/system_platform.rs"]
@@ -107,19 +117,27 @@ impl Services for Clock<'_> {
     }
 }
 fn with_parent(test: impl FnOnce(&mut pf_software::PfSoftware)) {
+    with_parent_profile(0x14, 0, 0x14000000, test)
+}
+fn with_parent_profile(
+    architecture: u32,
+    implementation: u32,
+    boot42: u32,
+    test: impl FnOnce(&mut pf_software::PfSoftware),
+) {
     unsafe {
         fixture_context(42, 0, 0, 0);
     }
     let mut arch =
         pf_software::ArchitectureRegistry::<1>::new(NonZeroU64::new(0x24030000).unwrap());
     let key = gpu_arch::Key {
-        architecture: 0x14,
-        implementation: 0,
+        architecture,
+        implementation,
         hidrev: 0,
         tegra_type: 0,
     };
     let profile = Profile::from_normal_pci(&PciSelection {
-        boot42: 0x14000000,
+        boot42,
         boot4: 0,
         virtualization_8f020: None,
         linux_is_virtfn: false,
@@ -599,4 +617,67 @@ fn reject_short_identity_pin(
 fn reject_escaping_record(identity: &Binding) -> timeout_runtime::Operation<'_, Binding> {
     let mut record = timeout_runtime::Record::new();
     record.bind(identity)
+}
+
+#[test]
+fn gp106_actual_cpu_owner_configures_original_default_and_current_thread() {
+    let _lock = LOCK.lock().unwrap();
+    with_parent_profile(0x13, 6, 0x136a1000, |parent| {
+        assert_eq!(
+            parent.bind_legacy_boot(0x136000a1, 0x136a1000, 0),
+            Ok(NvStatus::OK)
+        );
+        parent
+            .with_image(|image| {
+                assert_eq!(
+                    u32::from_le_bytes(image[0x9e8..0x9ec].try_into().unwrap()),
+                    0x20
+                )
+            })
+            .unwrap();
+        let registry =
+            thread_state::Registry::new(database(), NonZeroU32::new(1).unwrap()).unwrap();
+        let mut clock = Clock {
+            now: 100,
+            fail: false,
+            expected: None,
+        };
+        let mut entry = unsafe { registry.enter(0, 123, &mut clock) }
+            .unwrap()
+            .unwrap();
+        clock.expected = Some(&registry);
+        let mut os = Os { calls: 0, fail: 0 };
+        let mut record = timeout_runtime::Record::new();
+        let identity = Binding {
+            logical: parent.logical_base().unwrap(),
+        };
+        unsafe {
+            record
+                .bind(&identity)
+                .initialize(parent, &mut entry, &mut os, &mut clock)
+        }
+        .unwrap();
+        record
+            .bind(&identity)
+            .with_data(parent, |data| {
+                assert_eq!(data.default_us, 4_000_000);
+                assert_eq!(data.default_flags, 8);
+                assert_eq!(data.gpu, Some(GpuId(17)));
+            })
+            .unwrap();
+        assert!(parent.timeout_gpu_state().unwrap().attached_915);
+        assert_eq!(
+            entry.check_timeout(
+                &mut clock,
+                Some(nv_rs_core::gpu::thread_timeout::Gpu {
+                    id: GpuId(17),
+                    instance: 2,
+                    attached_915: true,
+                    reset_918: 0
+                }),
+                None
+            ),
+            Ok(NvStatus::OK)
+        );
+    });
 }

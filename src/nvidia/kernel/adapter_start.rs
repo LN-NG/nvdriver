@@ -1694,6 +1694,80 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 
+const NOTE_LEGACY_FB_MIB: u32 = 0x4c47_000a;
+const NOTE_GP106_POST: u32 = 0x4c47_0009;
+
+struct Gp106MemoryIo<'a> {
+    registers: &'a mut LockedGpuRegisters,
+    error: Option<i32>,
+}
+impl pramin::Registers for Gp106MemoryIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.registers.read(offset).map_err(|error| {
+            self.error = Some(error);
+            NvStatus(0x40)
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.registers.write(offset, value).map_err(|error| {
+            self.error = Some(error);
+            NvStatus(0x40)
+        })
+    }
+}
+
+/// GP106's ACR/PMU-only entry. GR discovery, FECS queries, runlists, compressed
+/// memory and modeset are not hardware prerequisites for this memory owner.
+#[inline(never)]
+fn boot_gp106_memory(lease: &GpuLease, runtime: bool) -> Result<(), i32> {
+    use nv_rs_core::mmu::vram;
+    let pci = lease.pci_token();
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && unsafe { crate::gp106_owner::memory_ready(pci) } {
+        return Ok(());
+    }
+    if lease.pci_identity()?.is_virtfn {
+        return Err(-95);
+    }
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let posted = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED)?;
+    unsafe { nv_rs_bringup_note(pci, NOTE_GP106_POST, posted) };
+    if posted & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT == 0 {
+        // DRAM POST is a hardware dependency; do not infer it from capacity.
+        // The existing cold-POST implementation is GV100-specific.
+        return Err(-95);
+    }
+    let mut probe = vram::Probe::new();
+    let mut io = Gp106MemoryIo {
+        registers: &mut guard,
+        error: None,
+    };
+    let facts = match probe.discover(&mut io) {
+        Ok(facts) => facts,
+        Err(error) => {
+            let original = io.error;
+            let _ = probe.recover(&mut io);
+            return Err(original.or(io.error).unwrap_or(match error {
+                vram::Error::VprScrubRequired => -95,
+                _ => -5,
+            }));
+        }
+    };
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_FB_MIB, (facts.bytes() >> 20) as u32) };
+    drop(guard);
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime {
+        unsafe {
+            crate::gp106_owner::prepare_memory(pci, facts)?;
+        }
+        // Memory ownership only. ACR authentication and PMU boot are later stages.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 0x10) };
+        return Ok(());
+    }
+    let _ = (runtime, facts);
+    Err(-95)
+}
+
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
 struct LegacyAcrScratch {
@@ -2265,6 +2339,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         return Err(-95);
     }
 
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 {
+        boot_gp106_memory(lease, runtime)?;
+        #[cfg(not(nv_rs_edu_guest))]
+        if runtime {
+            return boot_gp106_runtime(lease, level);
+        }
+        return Err(-95);
+    }
+
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
@@ -2823,6 +2906,41 @@ fn apply_opt_in_gddr5x_timings(
         }
         Err(_) => Gddr5xApplyOutcome::Unchanged,
     }
+}
+
+/// The GP106 branch returns before the Volta first-open scope. Establish its
+/// own actual current Entry and CPU timeout graph before ACR operations.
+#[cfg(not(nv_rs_edu_guest))]
+fn boot_gp106_runtime(lease: &GpuLease, level: u32) -> Result<(), i32> {
+    runtime_threads::with(|registry| {
+        let mut services = ThreadServices::new(UnavailableDiagnostics);
+        let mut current = unsafe {
+            registry.enter(
+                nv_rs_core::gpu::thread_timeout::NODE_DEVICE_INIT,
+                nv_rs_gpu_first_open as *const () as u64,
+                &mut services,
+            )
+        }
+        .map_err(status_errno)?
+        .ok_or(-95)?;
+        let _api = unsafe { ApiGuard::acquire() };
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        unsafe {
+            device_software::prepare(lease, &mut guard).map_err(|error| error.kernel)?;
+            configure_timeout_with(lease, &mut guard, |owner, view| {
+                if !core::ptr::eq(owner, current.registry()) {
+                    return Err(-19);
+                }
+                initialize_timeout(view, &mut current, &mut services)
+            })?;
+        }
+        drop(guard);
+        crate::gp106_bringup::prepare(lease)?;
+        if level >= 2 {
+            crate::gp106_bringup::upload(lease)?;
+        }
+        Ok(())
+    })?
 }
 
 /// Resolves `(runtime_engines, bringup_level)` uniformly across GSP-RM, Maxwell/Pascal,

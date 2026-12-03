@@ -29,6 +29,12 @@ void fixture_operation_destroy(void*p){assert(!pthread_mutex_destroy(p));free(p)
 static u64 boot_trace[8];
 static unsigned boot_reads, boot_fail_at;
 static u32 boot4;
+static u32 boot0 = 0x140000a1, boot42 = 0x14000000;
+void fixture_boot_profile(u32 value0, u32 value42)
+{
+    boot0 = value0;
+    boot42 = value42;
+}
 void fixture_boot_config(u32 value, unsigned fail_at)
 {
     boot4 = value;
@@ -47,9 +53,9 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
     if (boot_reads == boot_fail_at)
         return -EIO;
     switch (offset) {
-    case 0: *value = 0x140000a1; break;
+    case 0: *value = boot0; break;
     case 4: *value = boot4; break;
-    case 0xa00: *value = 0x14000000; break;
+    case 0xa00: *value = boot42; break;
     default: *value = 0x1000; break;
     }
     return 0;

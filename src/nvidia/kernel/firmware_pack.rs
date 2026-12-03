@@ -1,13 +1,14 @@
 //! Owner of the packed firmware container loaded through the Linux firmware
 //! loader. The container replaces the read-only data the original driver
-//! carries: tools/extract_gv100_firmware.py copies the stored descriptor bytes
-//! out of the user's own 580.178.04 driver. Loading proves only that the file
-//! is present and well formed; the payloads remain packed and untrusted.
+//! carries: tools/extract_gv100_firmware.py and tools/gp106/acr_firmware.py
+//! copy stored descriptor bytes out of the user's own 580.178.04 driver.
+//! Loading checks the container format. The payloads remain packed and untrusted.
 use core::{ffi::c_void, ptr::NonNull};
 use nv_rs_core::gpu::firmware_pack::{self, Pack};
 
 /// Path below the firmware search directories, NUL terminated.
 const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
+const GP106_ACR: &[u8] = b"nvidia-rs/580.178.04/gp106-acr.fw\0";
 const GM20X: &[u8] = b"nvidia-rs/580.178.04/gm20x.fw\0";
 const GP100: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
 const GP10X: &[u8] = b"nvidia-rs/580.178.04/gp10x.fw\0";
@@ -21,6 +22,28 @@ unsafe extern "C" {
         handle: *mut *mut c_void,
     ) -> i32;
     fn nv_rs_firmware_release(handle: *mut c_void);
+    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
+    fn nv_rs_clock_store_free(buffer: *mut c_void) -> i32;
+}
+
+/// CPU scratch storage shared by firmware paths; construction starts no engine.
+pub(crate) struct Storage {
+    pub(crate) pointer: NonNull<c_void>,
+}
+impl Storage {
+    pub(crate) fn zeroed(bytes: usize) -> Option<Self> {
+        Some(Self {
+            pointer: NonNull::new(unsafe { nv_rs_clock_store_alloc(bytes) })?,
+        })
+    }
+    pub(crate) fn aligned_for<T>(&self) -> bool {
+        (self.pointer.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>())
+    }
+}
+impl Drop for Storage {
+    fn drop(&mut self) {
+        let _ = unsafe { nv_rs_clock_store_free(self.pointer.as_ptr()) };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +94,13 @@ impl LoadedPack {
     /// in sleepable process context without spinlocks held.
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
         unsafe { Self::request_named(pci, GV100) }
+    }
+
+    /// GP106 HS/LS ACR data and SEC2 bootstrap loader, without GR dependencies.
+    /// # Safety
+    /// Same PCI owner and process-context contract as [`Self::request_gv100`].
+    pub unsafe fn request_gp106_acr(pci: *mut c_void) -> Result<Self, Error> {
+        unsafe { Self::request_named(pci, GP106_ACR) }
     }
 
     /// Load and validate the Maxwell/Pascal pre-GSP container for `chip_id`.

@@ -72,6 +72,15 @@ struct resource resource[6];
 #endif
 };
 static int fail_at,allocations,warnings;
+static int console_handoff_error;
+static unsigned int console_handoffs;
+static int aperture_remove_conflicting_pci_devices(struct pci_dev *p, const char *name)
+{
+    assert(p->driver && !strcmp(p->driver->name, name));
+    assert(!p->enables && !p->region && !p->mappings);
+    console_handoffs++;
+    return console_handoff_error;
+}
 static struct pci_dev *current,*lookup_device;
 static unsigned int lookup_calls,lookup_gets,lookup_puts,mmio_reads,mmio_writes;
 #ifndef NV_RS_PCI_MOCK_MMIO_DWORDS

@@ -23,7 +23,7 @@ use crate::{
     registry::CompleteDwordRegistry,
     timeout_runtime::InitialNbsi,
 };
-use core::{ffi::c_void, hint::black_box, ptr::NonNull};
+use core::{ffi::c_void, hint::black_box};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
@@ -40,8 +40,6 @@ use nv_rs_core::{
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
-    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
-    fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
 }
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
@@ -186,26 +184,7 @@ static SNAPSHOT: [u32; 10] = [
     hs::VPR_INDEX,
 ];
 
-/// Zeroed kernel storage released on drop.
-pub(crate) struct Storage {
-    pub(crate) pointer: NonNull<c_void>,
-}
-impl Storage {
-    pub(crate) fn zeroed(bytes: usize) -> Option<Self> {
-        let pointer = NonNull::new(unsafe { nv_rs_clock_store_alloc(bytes) })?;
-        Some(Self { pointer })
-    }
-    /// The allocator returns at least pointer alignment.
-    pub(crate) fn aligned_for<T>(&self) -> bool {
-        (self.pointer.as_ptr() as usize).is_multiple_of(core::mem::align_of::<T>())
-    }
-}
-impl Drop for Storage {
-    fn drop(&mut self) {
-        // Process context is the same as at allocation, so this cannot refuse.
-        let _ = unsafe { nv_rs_clock_store_free(self.pointer.as_ptr()) };
-    }
-}
+pub(crate) use crate::firmware_pack::Storage;
 
 pub(crate) struct Notes(pub(crate) *mut c_void);
 impl Notes {

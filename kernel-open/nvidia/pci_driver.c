@@ -10,6 +10,7 @@
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "gpu_owner.h"
+#include "gpu_bridge.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
@@ -69,6 +70,24 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
+/* Device IDs identify GP106 for the pre-MMIO firmware aperture handoff.
+ * The Rust boot path independently validates the chip and PCI function. */
+static bool nv_rs_gp106_runtime_takeover(const struct pci_dev *pdev)
+{
+    if (pdev->is_virtfn || !nv_rs_runtime_engines() || nv_rs_bringup_level())
+        return false;
+    switch (pdev->device) {
+    case 0x1c00: case 0x1c01: case 0x1c02: case 0x1c03: case 0x1c04:
+    case 0x1c06: case 0x1c07: case 0x1c09:
+    case 0x1c20: case 0x1c21: case 0x1c22: case 0x1c23: case 0x1c2d:
+    case 0x1c30: case 0x1c31: case 0x1c35: case 0x1c36:
+    case 0x1c60: case 0x1c61: case 0x1c62: case 0x1c70:
+        return true;
+    default:
+        return false;
+    }
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -87,7 +106,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  pdev->subsystem_vendor, pdev->subsystem_device);
         return -ENODEV;
     }
-    error = nv_rs_pci_open(pdev, &lease);
+    error = nv_rs_gp106_runtime_takeover(pdev) ? nv_rs_pci_open_runtime(pdev, &lease)
+                                             : nv_rs_pci_open(pdev, &lease);
     if (error) return error;
     error = nv_rs_pci_read32(lease, 0, &info.boot0);
     if (error) goto fail_lease;

@@ -8,6 +8,16 @@ static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=
 static void clean(struct pci_dev*p){CHECK(p->references==1&&p->enables==0&&p->region==0&&p->mappings==0&&allocations==0);}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
+ CHECK(console_handoffs==0);
+ p.driver=&other;CHECK(nv_rs_pci_open_runtime(&p,&lease)==-EPERM&&lease==NULL&&console_handoffs==0);clean(&p);
+ p=initial();p.class=0x030100;CHECK(nv_rs_pci_open_runtime(&p,&lease)==-ENODEV&&console_handoffs==0);clean(&p);
+ p=initial();p.length=0xa00;CHECK(nv_rs_pci_open_runtime(&p,&lease)==-ENXIO&&console_handoffs==0);clean(&p);
+ p=initial();console_handoff_error=-EBUSY;CHECK(nv_rs_pci_open_runtime(&p,&lease)==-EBUSY&&lease==NULL&&console_handoffs==1);clean(&p);
+ console_handoff_error=0;
+ for(fail_at=1;fail_at<=5;fail_at++){p=initial();CHECK(nv_rs_pci_open_runtime(&p,&lease)!=0&&lease==NULL);clean(&p);}fail_at=0;
+ p=initial();CHECK(!nv_rs_pci_open_runtime(&p,&lease)&&console_handoffs==7);nv_rs_pci_put(lease);clean(&p);
+ unsigned int handoffs_before_diagnostic=console_handoffs;
+ p=initial();
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
  p=initial();p.class=0x030100;CHECK(nv_rs_pci_open(&p,&lease)==-ENODEV);clean(&p);
  p=initial();p.length=0xa00;CHECK(nv_rs_pci_open(&p,&lease)==-ENXIO);clean(&p);
@@ -100,5 +110,6 @@ int main(void){
  mapped=11;physical=22;extent=33;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);
  CHECK(mapped==11&&physical==22&&extent==33);
  nv_rs_pci_put(lease);CHECK(p.references==2&&p.region==1);nv_rs_pci_put(lease);clean(&p);CHECK(!p.master);CHECK(warnings==0);
+ CHECK(console_handoffs==handoffs_before_diagnostic);
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

@@ -435,6 +435,11 @@ pub struct View<'a> {
     pub context_logical: NonZeroU64,
 }
 impl View<'_> {
+    pub(crate) fn gp106_wait_inputs(
+        &mut self,
+    ) -> Result<crate::gp106_wait::Inputs, crate::timeout_runtime::Error> {
+        crate::gp106_wait::Inputs::capture(&self.record.bind(self.identity), self.parent)
+    }
     pub fn timeout_key(&self) -> GpuId {
         self.identity.key
     }

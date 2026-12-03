@@ -54,6 +54,22 @@ mod ga10x_mem;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_objects;
 #[allow(dead_code)]
+mod gp106_acr_resources;
+#[allow(dead_code)]
+mod gp106_bar2;
+mod gp106_bringup;
+#[allow(dead_code)]
+mod gp106_flush;
+#[allow(dead_code)]
+mod gp106_hooks;
+#[allow(dead_code)]
+mod gp106_sec2_exec;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp106_owner;
+#[allow(dead_code)]
+mod gp106_wait;
+#[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;

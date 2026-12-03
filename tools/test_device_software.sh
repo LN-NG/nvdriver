@@ -3,10 +3,10 @@ set -eu
 cd "$(dirname "$0")/.."
 OUT=target/device-software
 mkdir -p "$OUT"
-cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -pthread -Itests/software-manager -Itests/dma-mock -c tests/device-software/fixture.c -o "$OUT/fixture.o"
-cc -std=c11 -Wall -Wextra -Werror -pthread -Itests/software-manager -c tests/device-software/manager.c -o "$OUT/manager.o"
-cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -c tests/pf-software/registry.c -o "$OUT/registry.o"
-cc -std=c11 -Wall -Wextra -Werror -pthread -c tests/device-software/thread.c -o "$OUT/thread.o"
+cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -pthread -Itests/software-manager -Itests/dma-mock -fPIE -c tests/device-software/fixture.c -o "$OUT/fixture.o"
+cc -std=c11 -Wall -Wextra -Werror -pthread -Itests/software-manager -fPIE -c tests/device-software/manager.c -o "$OUT/manager.o"
+cc -D_GNU_SOURCE -std=c11 -Wall -Wextra -Werror -fPIE -c tests/pf-software/registry.c -o "$OUT/registry.o"
+cc -std=c11 -Wall -Wextra -Werror -pthread -fPIE -c tests/device-software/thread.c -o "$OUT/thread.o"
 if [ -z "${RUSTC:-}" ]; then
     if RUSTC=$(command -v rustc 2>/dev/null); then
         :
